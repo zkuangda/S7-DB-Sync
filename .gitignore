@@ -1,0 +1,17 @@
+# .NET build & publish outputs
+bin/
+obj/
+release/
+*.user
+*.suo
+*.cache
+.vs/
+
+# Runtime generated backups & history
+Backups/
+recent.json
+*.log
+
+# Temp files
+_tmp_*/
+*.tmp
