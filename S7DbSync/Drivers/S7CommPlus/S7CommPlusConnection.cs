@@ -387,19 +387,35 @@ namespace S7CommPlusDriver
 
         #region Public Methods
         /// <summary>
-        /// Establishes a connection to the PLC.
+        /// Establishes a TLS 1.3 S7CommPlus connection to modern S7-1200 (FW &gt;= V4.5) / S7-1500 (FW &gt;= V2.9) PLCs.
         /// </summary>
-        /// <param name="address">PLC IP address</param>
-        /// <param name="password">PLC password (if set)</param>
-        /// <param name="timeoutMs">read timeout in milliseconds (default: 5000 ms)</param>
-        /// <returns></returns>
         public int Connect(string address, string password = "", string username = "", int timeoutMs = 5000)
+        {
+            return ConnectInternal(address, password, username, timeoutMs, useTls: true);
+        }
+
+        /// <summary>
+        /// Establishes a non-TLS S7CommPlus connection to older S7-1200 (FW V4.0~V4.4) / S7-1500 (FW V1.5~V2.8) PLCs
+        /// without requiring PUT/GET enabled.
+        /// </summary>
+        public int ConnectLegacy(string address, string password = "", string username = "", int timeoutMs = 5000)
+        {
+            return ConnectInternal(address, password, username, timeoutMs, useTls: false);
+        }
+
+        private int ConnectInternal(string address, string password, string username, int timeoutMs, bool useTls)
         {
             if (timeoutMs > 0) {
                 m_ReadTimeout = timeoutMs;
             }
 
             m_LastError = 0;
+            m_SessionId = 0;
+            m_SessionId2 = 0;
+            m_SequenceNumber = 0;
+            m_IntegrityId = 0;
+            m_IntegrityId_Set = 0;
+
             int res;
             int Elapsed = Environment.TickCount;
             m_client = new S7Client();
@@ -413,45 +429,47 @@ namespace S7CommPlusDriver
             if (res != 0)
                 return res;
 
-            #region Step 1: Unencrypted InitSSL Request / Response
-
-            InitSslRequest sslReq = new InitSslRequest(ProtocolVersion.V1, 0 , 0);
-            res = SendS7plusFunctionObject(sslReq);
-            if (res != 0)
+            if (useTls)
             {
-                m_client.Disconnect();
-                return res;
+                #region Step 1: Unencrypted InitSSL Request / Response
+
+                InitSslRequest sslReq = new InitSslRequest(ProtocolVersion.V1, 0, 0);
+                res = SendS7plusFunctionObject(sslReq);
+                if (res != 0)
+                {
+                    m_client.Disconnect();
+                    return res;
+                }
+                m_LastError = 0;
+                WaitForNewS7plusReceived(m_ReadTimeout);
+                if (m_LastError != 0)
+                {
+                    m_client.Disconnect();
+                    return m_LastError;
+                }
+                InitSslResponse sslRes = InitSslResponse.DeserializeFromPdu(m_ReceivedPDU);
+                if (sslRes == null)
+                {
+                    Console.WriteLine("S7CommPlusConnection - Connect: InitSslResponse with Error!");
+                    m_client.Disconnect();
+                    return m_LastError != 0 ? m_LastError : S7Consts.errIsoInvalidPDU;
+                }
+
+                #endregion
+
+                #region Step 2: Activate TLS. Everything from here onwards is TLS encrypted.
+
+                res = m_client.SslActivate();
+                if (res != 0)
+                {
+                    m_client.Disconnect();
+                    return res;
+                }
+
+                #endregion
             }
-            m_LastError = 0;
-            WaitForNewS7plusReceived(m_ReadTimeout);
-            if (m_LastError != 0)
-            {
-                m_client.Disconnect();
-                return m_LastError;
-            }
-            InitSslResponse sslRes;
-            sslRes = InitSslResponse.DeserializeFromPdu(m_ReceivedPDU);
-            if (sslRes == null)
-            {
-                Console.WriteLine("S7CommPlusConnection - Connect: InitSslResponse with Error!");
-                m_client.Disconnect();
-                return m_LastError;
-            }
 
-            #endregion
-
-            #region Step 2: Activate TLS. Everything from here onwards is TLS encrypted.
-
-            res = m_client.SslActivate();
-            if (res != 0)
-            {
-                m_client.Disconnect();
-                return res;
-            }
-
-            #endregion
-
-            #region Step 3: CreateObjectRequest / Response (with TLS)
+            #region Step 3: CreateObjectRequest / Response (TLS or Plaintext Legacy)
 
             var createObjReq = new CreateObjectRequest(ProtocolVersion.V1, 0, false);
             createObjReq.SetNullServerSessionData();
@@ -470,13 +488,12 @@ namespace S7CommPlusDriver
             }
 
             var createObjRes = CreateObjectResponse.DeserializeFromPdu(m_ReceivedPDU);
-            if (createObjRes == null)
+            if (createObjRes == null || createObjRes.ObjectIds == null || createObjRes.ObjectIds.Count < 2)
             {
                 Console.WriteLine("S7CommPlusConnection - Connect: CreateObjectResponse with Error!");
                 m_client.Disconnect();
                 return S7Consts.errIsoInvalidPDU;
             }
-            // There are (always?) at least two IDs in the response.
             // Usually the first is used for polling data, and the 2nd for jobs which use notifications, e.g. alarming, subscriptions.
             m_SessionId = createObjRes.ObjectIds[0];
             m_SessionId2 = createObjRes.ObjectIds[1];
@@ -484,7 +501,11 @@ namespace S7CommPlusDriver
 
             // Evaluate Struct 314
             PValue sval = createObjRes.ResponseObject.GetAttribute(Ids.ServerSessionVersion);
-            ValueStruct serverSession = (ValueStruct)sval;
+            if (sval is not ValueStruct serverSession)
+            {
+                m_client.Disconnect();
+                return S7Consts.errIsoInvalidPDU;
+            }
 
             #endregion
 
@@ -525,8 +546,8 @@ namespace S7CommPlusDriver
             }
             #endregion
 
-            #region Step 6: Password
-            res = legitimate(serverSession, password, username);
+            #region Step 6: Password / Access Level Legitimation
+            res = legitimate(serverSession, password, username, useTls);
             if (res != 0) {
                 m_client.Disconnect();
                 return res;
@@ -778,6 +799,46 @@ namespace S7CommPlusDriver
                 }
             }
             return 0;
+        }
+
+        public int GetDatablockCatalog(out List<DatablockInfo> catalog)
+        {
+            if (dbInfoList == null)
+            {
+                int listRes = GetListOfDatablocks(out dbInfoList);
+                if (listRes != 0)
+                {
+                    catalog = new List<DatablockInfo>();
+                    return listRes;
+                }
+            }
+            catalog = new List<DatablockInfo>(dbInfoList);
+            return 0;
+        }
+
+        public int BrowseSingleDatablockByName(string dbSymbolName, out DatablockInfo targetDb, out List<VarInfo> varInfoList)
+        {
+            targetDb = null;
+            varInfoList = new List<VarInfo>();
+
+            if (dbInfoList == null)
+            {
+                int listRes = GetListOfDatablocks(out dbInfoList);
+                if (listRes != 0)
+                {
+                    return listRes;
+                }
+            }
+
+            string clean = (dbSymbolName ?? string.Empty).Trim().Trim('"');
+            targetDb = dbInfoList.Find(d =>
+                string.Equals(d.db_name?.Trim().Trim('"'), clean, StringComparison.OrdinalIgnoreCase));
+            if (targetDb == null)
+            {
+                return S7Consts.errCliItemNotAvailable;
+            }
+
+            return BrowseSingleDatablock(targetDb.db_number, out targetDb, out varInfoList);
         }
 
         /// <summary>

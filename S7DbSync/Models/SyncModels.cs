@@ -49,10 +49,12 @@ public sealed class SymbolicVariableItem
 {
     public bool Selected { get; set; }
     public int DbNumber { get; set; }
+    public string DbSymbolName { get; set; } = string.Empty;
     public string Path { get; set; } = string.Empty;
     [JsonIgnore]
     public string AccessSequence { get; set; } = string.Empty;
     public string TypeName { get; set; } = string.Empty;
+    public string OffsetDisplay { get; set; } = string.Empty;
     public int DatatypeId { get; set; }
     public int SoftdatatypeId { get; set; }
     public string BackupValueText { get; set; } = string.Empty;
@@ -63,6 +65,11 @@ public sealed class SymbolicVariableItem
     public string? OnlineTypeName { get; set; }
     public DiffStatus Status { get; set; } = DiffStatus.Read;
     public string StatusDetail { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    public string TargetKey => DbNumber > 0
+        ? $"DB{DbNumber}"
+        : (string.IsNullOrWhiteSpace(DbSymbolName) ? "DB0" : DbSymbolName.Trim());
 }
 
 public sealed class SymbolicSyncSummary

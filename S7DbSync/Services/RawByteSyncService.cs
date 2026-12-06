@@ -40,9 +40,20 @@ public sealed class RawByteSyncService
         Action<string>? log = null,
         CancellationToken ct = default)
     {
-        int length = explicitByteLength > 0
-            ? explicitByteLength
-            : await _lengthProbe.ProbeLengthAsync(client, dbNumber, log, ct);
+        int length = explicitByteLength;
+        if (length <= 0)
+        {
+            int? exactLen = await client.TryGetExactDbLengthAsync(dbNumber, ct);
+            if (exactLen.HasValue && exactLen.Value > 0)
+            {
+                length = exactLen.Value;
+                log?.Invoke($"DB{dbNumber} 通过 S7 AG 块信息精确获取长度：{length} 字节（无需二分试探）。");
+            }
+            else
+            {
+                length = await _lengthProbe.ProbeLengthAsync(client, dbNumber, log, ct);
+            }
+        }
 
         if (length <= 0)
         {
@@ -60,7 +71,7 @@ public sealed class RawByteSyncService
             PlcIp = client.Ip,
             Protocol = client.ProtocolKey,
             CpuInfo = client.CpuInfo,
-            CpuSerial = string.Empty,
+            CpuSerial = client.CpuSerial,
             DbNumber = dbNumber,
             IsOptimized = false,
             ByteLength = data.Length
@@ -79,7 +90,14 @@ public sealed class RawByteSyncService
         Action<string>? log = null,
         CancellationToken ct = default)
     {
-        int currentLen = await _lengthProbe.ProbeLengthAsync(client, dbNumber, log, ct);
+        int? exactLen = await client.TryGetExactDbLengthAsync(dbNumber, ct);
+        int currentLen = exactLen.HasValue && exactLen.Value > 0
+            ? exactLen.Value
+            : await _lengthProbe.ProbeLengthAsync(client, dbNumber, log, ct);
+        if (exactLen.HasValue && exactLen.Value > 0)
+        {
+            log?.Invoke($"DB{dbNumber} 通过 S7 AG 块信息精确获取当前长度：{currentLen} 字节。");
+        }
         var summary = new RawByteDiffSummary
         {
             DbNumber = dbNumber,
@@ -139,6 +157,7 @@ public sealed class RawByteSyncService
             PlcIp = client.Ip,
             Protocol = client.ProtocolKey,
             CpuInfo = client.CpuInfo,
+            CpuSerial = client.CpuSerial,
             DbNumber = diff.DbNumber,
             IsOptimized = false,
             ByteLength = diff.OnlineData.Length

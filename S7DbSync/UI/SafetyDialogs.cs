@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using AntdUI;
+using S7DbSync.Drivers;
 using S7DbSync.Models;
 
 namespace S7DbSync.UI;
@@ -267,6 +270,127 @@ public static class SafetyDialogs
 
         FinishBaseDialog(dlg, root);
         return dlg.ShowDialog(owner) == DialogResult.OK;
+    }
+
+    public static List<DbBlockDescriptor>? ShowDbCatalogPicker(
+        Form owner,
+        string targetBadge,
+        IReadOnlyList<DbBlockDescriptor> catalog)
+    {
+        using var dlg = CreateBaseDialog(owner, $"浏览 PLC 数据块列表 — {targetBadge}", 620, 480);
+
+        var root = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 4,
+            Padding = new Padding(12)
+        };
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+
+        var txtFilter = new AntdUI.Input
+        {
+            Dock = DockStyle.Fill,
+            PlaceholderText = "按 DB 号、符号名或来源区域筛选...",
+            AllowClear = true,
+            Radius = 4,
+            WaveSize = 0
+        };
+
+        var lblHint = new System.Windows.Forms.Label
+        {
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = AntdUI.Style.Get(Colour.TextSecondary),
+            Text = $"共发现 {catalog.Count} 个可访问数据块（勾选一个或多个后点击「选定填入」）"
+        };
+
+        var listBox = new CheckedListBox
+        {
+            Dock = DockStyle.Fill,
+            CheckOnClick = true,
+            BorderStyle = BorderStyle.FixedSingle,
+            BackColor = AntdUI.Style.Get(Colour.BgBase),
+            ForeColor = AntdUI.Style.Get(Colour.Text),
+            Font = new Font("Consolas", 9.2f),
+            IntegralHeight = false
+        };
+
+        var selectedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<DbBlockDescriptor> visibleItems = new();
+
+        void RebuildList()
+        {
+            string kw = txtFilter.Text?.Trim() ?? string.Empty;
+            visibleItems = catalog
+                .Where(d => string.IsNullOrEmpty(kw) ||
+                            d.DisplayLabel.Contains(kw, StringComparison.OrdinalIgnoreCase) ||
+                            d.SymbolName.Contains(kw, StringComparison.OrdinalIgnoreCase) ||
+                            d.SourceArea.Contains(kw, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            listBox.BeginUpdate();
+            listBox.Items.Clear();
+            foreach (var d in visibleItems)
+            {
+                string key = string.IsNullOrEmpty(d.NodeId) ? d.DisplayLabel : d.NodeId;
+                string line = string.IsNullOrWhiteSpace(d.SourceArea)
+                    ? d.DisplayLabel
+                    : $"{d.DisplayLabel}    [{d.SourceArea}]";
+                listBox.Items.Add(line, selectedKeys.Contains(key));
+            }
+            listBox.EndUpdate();
+        }
+
+        listBox.ItemCheck += (_, e) =>
+        {
+            if (e.Index >= 0 && e.Index < visibleItems.Count)
+            {
+                var d = visibleItems[e.Index];
+                string key = string.IsNullOrEmpty(d.NodeId) ? d.DisplayLabel : d.NodeId;
+                if (e.NewValue == CheckState.Checked) selectedKeys.Add(key);
+                else selectedKeys.Remove(key);
+            }
+        };
+
+        txtFilter.TextChanged += (_, _) => RebuildList();
+        RebuildList();
+
+        var btnSelectAll = CreateDialogButton("全选当前", TTypeMini.Default, 92);
+        var btnClearAll = CreateDialogButton("清空", TTypeMini.Default, 68);
+        var btnOk = CreateDialogButton("选定填入", TTypeMini.Primary, 108);
+        var btnCancel = CreateDialogButton("取消", TTypeMini.Default, 80);
+
+        btnSelectAll.Click += (_, _) =>
+        {
+            for (int i = 0; i < listBox.Items.Count; i++) listBox.SetItemChecked(i, true);
+        };
+        btnClearAll.Click += (_, _) =>
+        {
+            selectedKeys.Clear();
+            for (int i = 0; i < listBox.Items.Count; i++) listBox.SetItemChecked(i, false);
+        };
+        btnOk.Click += (_, _) => { dlg.DialogResult = DialogResult.OK; dlg.Close(); };
+        btnCancel.Click += (_, _) => { dlg.DialogResult = DialogResult.Cancel; dlg.Close(); };
+
+        root.Controls.Add(txtFilter, 0, 0);
+        root.Controls.Add(lblHint, 0, 1);
+        root.Controls.Add(listBox, 0, 2);
+        root.Controls.Add(CreateButtonRow(btnSelectAll, btnClearAll, btnOk, btnCancel), 0, 3);
+
+        FinishBaseDialog(dlg, root);
+        if (dlg.ShowDialog(owner) != DialogResult.OK)
+        {
+            return null;
+        }
+
+        return catalog
+            .Where(d => selectedKeys.Contains(string.IsNullOrEmpty(d.NodeId) ? d.DisplayLabel : d.NodeId))
+            .ToList();
     }
 
     private static Form CreateBaseDialog(Form owner, string title, int width, int height)

@@ -28,8 +28,11 @@
 
   <ItemGroup>
     <PackageReference Include="AntdUI" Version="2.*" />
-    <PackageReference Include="BouncyCastle.Cryptography" Version="2.*" />
-    <PackageReference Include="S7netplus" Version="0.*" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <PackageReference Include="OPCFoundation.NetStandard.Opc.Ua.Client" Version="1.5.374.126" />
+    <PackageReference Include="OPCFoundation.NetStandard.Opc.Ua.Configuration" Version="1.5.374.126" />
+    <PackageReference Include="S7netplus" Version="0.20.0" />
+    <PackageReference Include="Sharp7" Version="1.1.84" />
   </ItemGroup>
 
 </Project>

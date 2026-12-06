@@ -9,6 +9,7 @@ release/
 
 # Runtime generated backups & history
 Backups/
+OpcUaCerts/
 recent.json
 settings.json
 *.log

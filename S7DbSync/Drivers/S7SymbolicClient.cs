@@ -17,6 +17,7 @@ public sealed class S7SymbolicClient : IS7SymbolicClient
     private bool _disposed;
 
     public string Ip { get; }
+    public string ProtocolKey => IsTls ? "S7CommPlus" : "S7CommPlusLegacy";
     public string CpuInfo => FormatCpuInfo(_conn.CpuInfoString);
     public string CpuSerial => _conn.CpuSerialNumber;
     public bool IsTls => _conn.IsTlsActive;
@@ -66,28 +67,53 @@ public sealed class S7SymbolicClient : IS7SymbolicClient
         string username,
         string password,
         int timeoutMs,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool useTls = true)
     {
         return await Task.Run(() =>
         {
             ct.ThrowIfCancellationRequested();
             var conn = new S7CommPlusConnection();
-            int res = conn.Connect(ip, password ?? string.Empty, username ?? string.Empty, timeoutMs);
+            int res = useTls
+                ? conn.Connect(ip, password ?? string.Empty, username ?? string.Empty, timeoutMs)
+                : conn.ConnectLegacy(ip, password ?? string.Empty, username ?? string.Empty, timeoutMs);
             if (res != 0)
             {
                 try { conn.Disconnect(); } catch { }
-                return ((S7SymbolicClient?)null, res, TranslateError(res));
+                return ((S7SymbolicClient?)null, res, TranslateError(res, useTls));
             }
             return (new S7SymbolicClient(ip, conn), 0, string.Empty);
         }, ct);
     }
 
-    public async Task<SymbolicDbReadResult> ReadDbAsync(int dbNumber, CancellationToken ct = default)
+    public async Task<List<DbBlockDescriptor>> ListDatablocksAsync(CancellationToken ct = default)
     {
         await _ioLock.WaitAsync(ct);
         try
         {
-            return await Task.Run(() => ReadDbInternal(dbNumber, ct), ct);
+            return await Task.Run(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                _conn.InvalidateDatablockCache();
+                int res = _conn.GetDatablockCatalog(out var catalog);
+                if (res != 0)
+                {
+                    throw new IOException($"无法浏览 PLC 数据块列表：{TranslateError(res, IsTls)}");
+                }
+                var list = new List<DbBlockDescriptor>(catalog.Count);
+                foreach (var db in catalog)
+                {
+                    list.Add(new DbBlockDescriptor
+                    {
+                        DbNumber = (int)db.db_number,
+                        SymbolName = db.db_name ?? $"DB{db.db_number}",
+                        NodeId = $"0x{db.db_block_relid:X}",
+                        SourceArea = IsTls ? "S7CommPlus (TLS)" : "S7CommPlus (非TLS)"
+                    });
+                }
+                list.Sort((a, b) => a.DbNumber.CompareTo(b.DbNumber));
+                return list;
+            }, ct);
         }
         finally
         {
@@ -95,23 +121,65 @@ public sealed class S7SymbolicClient : IS7SymbolicClient
         }
     }
 
-    private SymbolicDbReadResult ReadDbInternal(int dbNumber, CancellationToken ct)
+    public async Task<SymbolicDbReadResult> ReadDbAsync(int dbNumber, CancellationToken ct = default)
+    {
+        await _ioLock.WaitAsync(ct);
+        try
+        {
+            return await Task.Run(() => ReadDbInternal(dbNumber, null, ct), ct);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<SymbolicDbReadResult> ReadDbBySymbolAsync(string dbSymbolName, CancellationToken ct = default)
+    {
+        await _ioLock.WaitAsync(ct);
+        try
+        {
+            return await Task.Run(() => ReadDbInternal(0, dbSymbolName, ct), ct);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    private SymbolicDbReadResult ReadDbInternal(int dbNumber, string? dbSymbolName, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         // Always refresh DB metadata on read so structural changes after TIA download are captured accurately
         _conn.InvalidateDatablockCache();
 
-        int res = _conn.BrowseSingleDatablock((uint)dbNumber, out var dbInfo, out var varList);
-        if (res != 0 || dbInfo == null)
+        S7CommPlusConnection.DatablockInfo dbInfo;
+        List<VarInfo> varList;
+        int res;
+        if (dbNumber > 0)
         {
-            throw new IOException($"无法浏览 DB{dbNumber} 符号结构：{TranslateError(res)}");
+            res = _conn.BrowseSingleDatablock((uint)dbNumber, out dbInfo, out varList);
+            if (res != 0 || dbInfo == null)
+            {
+                throw new IOException($"无法浏览 DB{dbNumber} 符号结构：{TranslateError(res, IsTls)}");
+            }
+        }
+        else
+        {
+            res = _conn.BrowseSingleDatablockByName(dbSymbolName ?? string.Empty, out dbInfo, out varList);
+            if (res != 0 || dbInfo == null)
+            {
+                throw new IOException($"无法按符号名定位 DB “{dbSymbolName}”：{TranslateError(res, IsTls)}");
+            }
+            dbNumber = (int)dbInfo.db_number;
         }
 
+        bool isOptimized = DetectIsOptimized(varList);
         var result = new SymbolicDbReadResult
         {
             DbNumber = dbNumber,
             DbSymbolName = dbInfo.db_name ?? $"DB{dbNumber}",
-            IsOptimized = DetectIsOptimized(varList)
+            IsOptimized = isOptimized
         };
 
         var readableIndices = new List<int>();
@@ -122,17 +190,24 @@ public sealed class S7SymbolicClient : IS7SymbolicClient
             ct.ThrowIfCancellationRequested();
             string normalizedPath = NormalizePath(dbNumber, v.Name);
             string typeName = GetFriendlyTypeName(v.Softdatatype);
+            string offsetText = FormatOffsetDisplay(isOptimized, v);
+            uint? nonOptByte = isOptimized ? null : v.NonOptAddress;
+            byte? nonOptBit = isOptimized ? null : (byte)v.NonOptBitoffset;
 
             if (!IsSupportedSoftdatatype(v.Softdatatype))
             {
                 result.Tags.Add(new SymbolicOnlineTag
                 {
                     DbNumber = dbNumber,
+                    DbSymbolName = result.DbSymbolName,
                     Path = normalizedPath,
                     AccessSequence = v.AccessSequence,
                     TypeName = typeName,
                     DatatypeId = 0,
                     SoftdatatypeId = (int)v.Softdatatype,
+                    OffsetDisplay = offsetText,
+                    NonOptByteOffset = nonOptByte,
+                    NonOptBitOffset = nonOptBit,
                     ValueText = "<跳过>",
                     RawBase64 = string.Empty,
                     IsSupported = false,
@@ -145,11 +220,15 @@ public sealed class S7SymbolicClient : IS7SymbolicClient
             result.Tags.Add(new SymbolicOnlineTag
             {
                 DbNumber = dbNumber,
+                DbSymbolName = result.DbSymbolName,
                 Path = normalizedPath,
                 AccessSequence = v.AccessSequence,
                 TypeName = typeName,
                 DatatypeId = 0,
                 SoftdatatypeId = (int)v.Softdatatype,
+                OffsetDisplay = offsetText,
+                NonOptByteOffset = nonOptByte,
+                NonOptBitOffset = nonOptBit,
                 IsSupported = true
             });
             readableIndices.Add(idx);
@@ -162,7 +241,7 @@ public sealed class S7SymbolicClient : IS7SymbolicClient
             int readRes = _conn.ReadValues(addresses, out var values, out var errors);
             if (readRes != 0)
             {
-                throw new IOException($"读取 DB{dbNumber} 变量值失败：{TranslateError(readRes)}");
+                throw new IOException($"读取 DB{dbNumber} 变量值失败：{TranslateError(readRes, IsTls)}");
             }
 
             for (int i = 0; i < readableIndices.Count; i++)
@@ -306,6 +385,36 @@ public sealed class S7SymbolicClient : IS7SymbolicClient
         return false;
     }
 
+    public static string FormatOffsetDisplay(bool isOptimized, VarInfo v)
+    {
+        if (isOptimized)
+        {
+            return "优化块";
+        }
+        return FormatNonOptOffset(v.Softdatatype, v.NonOptAddress, (uint)Math.Max(0, v.NonOptBitoffset));
+    }
+
+    public static string FormatNonOptOffset(uint softdatatype, uint byteOffset, uint bitOffset)
+    {
+        return softdatatype switch
+        {
+            Softdatatype.S7COMMP_SOFTDATATYPE_BOOL or Softdatatype.S7COMMP_SOFTDATATYPE_BBOOL =>
+                $"DBX{byteOffset}.{bitOffset}",
+            Softdatatype.S7COMMP_SOFTDATATYPE_BYTE or Softdatatype.S7COMMP_SOFTDATATYPE_CHAR
+                or Softdatatype.S7COMMP_SOFTDATATYPE_SINT or Softdatatype.S7COMMP_SOFTDATATYPE_USINT =>
+                $"DBB{byteOffset}",
+            Softdatatype.S7COMMP_SOFTDATATYPE_INT or Softdatatype.S7COMMP_SOFTDATATYPE_UINT
+                or Softdatatype.S7COMMP_SOFTDATATYPE_WORD or Softdatatype.S7COMMP_SOFTDATATYPE_DATE
+                or Softdatatype.S7COMMP_SOFTDATATYPE_S5TIME or Softdatatype.S7COMMP_SOFTDATATYPE_WCHAR =>
+                $"DBW{byteOffset}",
+            Softdatatype.S7COMMP_SOFTDATATYPE_DINT or Softdatatype.S7COMMP_SOFTDATATYPE_UDINT
+                or Softdatatype.S7COMMP_SOFTDATATYPE_DWORD or Softdatatype.S7COMMP_SOFTDATATYPE_REAL
+                or Softdatatype.S7COMMP_SOFTDATATYPE_TIME or Softdatatype.S7COMMP_SOFTDATATYPE_TIMEOFDAY =>
+                $"DBD{byteOffset}",
+            _ => $"+{byteOffset}"
+        };
+    }
+
     private static string FormatPValueText(PValue pval, uint softdatatype, string path, string accessSeq)
     {
         try
@@ -399,18 +508,21 @@ public sealed class S7SymbolicClient : IS7SymbolicClient
         return raw.Trim();
     }
 
-    public static string TranslateError(int err) => err switch
+    public static string TranslateError(int err, bool isTls = true) => err switch
     {
         0 => "OK",
         S7Consts.errTCPConnectionTimeout => "TCP 连接超时 (端口 102 无响应)",
         S7Consts.errTCPConnectionFailed => "TCP 连接失败 (请检查 IP、网段或防火墙)",
         S7Consts.errTCPDataReceive => "接收 PLC 数据超时或连接被重置",
         S7Consts.errIsoConnect => "ISO-on-TCP 握手被拒绝",
-        S7Consts.errIsoInvalidPDU => "收到无效的 S7CommPlus 协议帧 (目标 PLC 可能不支持 TLS/OMS+)",
+        S7Consts.errIsoInvalidPDU => isTls
+            ? "收到无效的 S7CommPlus TLS 协议帧 (目标 PLC 可能为老固件，将尝试非TLS通道)"
+            : "收到无效的 S7CommPlus 非TLS 协议帧 (目标设备可能不支持 S7CommPlus)",
         S7Consts.errOpenSSL => "TLS 1.3 安全握手失败",
-        S7Consts.errCliAccessDenied or S7Consts.errCliInvalidPassword or S7Consts.errCliNeedPassword =>
-            "PLC 访问权限被拒绝：请检查“高级设置”中的用户名或 CPU 访问密码",
-        S7Consts.errCliFirmwareNotSupported => "目标 PLC 固件版本不支持 S7CommPlus TLS 安全会话 (将降级至传统协议)",
+        S7Consts.errCliAccessDenied or S7Consts.errCliInvalidPassword or S7Consts.errCliNeedPassword => isTls
+            ? "PLC 访问权限被拒绝：请检查“高级设置”中的用户名或 CPU 访问密码"
+            : "老固件 PLC 启用了访问保护密码：无TLS模式不支持旧加密登录，请改用 OPC UA 或升级固件至 V2.9+",
+        S7Consts.errCliFirmwareNotSupported => "目标 PLC 固件版本不支持 S7CommPlus TLS 安全会话 (可切换非TLS老固件档或 OPC UA)",
         S7Consts.errCliDeviceNotSupported => "目标设备类型不支持 S7CommPlus 协议",
         S7Consts.errCliItemNotAvailable => "目标 DB 块不存在或仅位于装载存储器中",
         _ => $"{S7Client.ErrorText(err)} (0x{err:X})"

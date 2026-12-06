@@ -20,14 +20,64 @@ namespace S7CommPlusDriver
         /// <summary>
         /// Legitimation stage of the connect routine
         /// </summary>
-        /// <param name="serverSession">Server sesstion information containing the firmware version</param>
+        /// <param name="serverSession">Server session information containing the firmware version</param>
         /// <param name="password">PLC password</param>
         /// <param name="username">PLC username (leave empty for legacy login)</param>
+        /// <param name="isTls">Whether TLS 1.3 session is active</param>
         /// <returns>error code (0 = ok)</returns>
-        private int legitimate(ValueStruct serverSession, string password, string username = "")
+        private int legitimate(ValueStruct serverSession, string password, string username = "", bool isTls = true)
         {
-            string sessionVersionPAOMString = ((ValueWString)serverSession.GetStructElement((uint)Ids.LID_SessionVersionSystemPAOMString)).GetValue();
-            CpuInfoString = sessionVersionPAOMString ?? string.Empty;
+            var paomVal = serverSession.GetStructElement((uint)Ids.LID_SessionVersionSystemPAOMString) as ValueWString;
+            string sessionVersionPAOMString = paomVal?.GetValue() ?? string.Empty;
+            CpuInfoString = sessionVersionPAOMString;
+
+            // Always query current protection level first so unprotected PLCs (any firmware, TLS or non-TLS) succeed cleanly.
+            var getVarSubstreamedReq = new GetVarSubstreamedRequest(ProtocolVersion.V2);
+            getVarSubstreamedReq.InObjectId = m_SessionId;
+            getVarSubstreamedReq.SessionId = m_SessionId;
+            getVarSubstreamedReq.Address = Ids.EffectiveProtectionLevel;
+            int res = SendS7plusFunctionObject(getVarSubstreamedReq);
+            if (res != 0)
+            {
+                m_client.Disconnect();
+                return res;
+            }
+            m_LastError = 0;
+            WaitForNewS7plusReceived(m_ReadTimeout);
+            if (m_LastError != 0)
+            {
+                m_client.Disconnect();
+                return m_LastError;
+            }
+
+            var getVarSubstreamedRes = GetVarSubstreamedResponse.DeserializeFromPdu(m_ReceivedPDU);
+            if (getVarSubstreamedRes == null || getVarSubstreamedRes.Value is not ValueUDInt levelVal)
+            {
+                Console.WriteLine("S7CommPlusConnection - Legitimate: GetVarSubstreamedResponse with Error!");
+                m_client.Disconnect();
+                return S7Consts.errIsoInvalidPDU;
+            }
+
+            // Check access level
+            UInt32 accessLevel = levelVal.GetValue();
+            EffectiveAccessLevel = accessLevel;
+            if (accessLevel <= AccessLevel.FullAccess)
+            {
+                return 0;
+            }
+
+            if (string.IsNullOrEmpty(password))
+            {
+                Console.WriteLine("S7CommPlusConnection - Legitimate: Warning: Access level is not fullaccess and no password set!");
+                return 0;
+            }
+
+            if (!isTls)
+            {
+                Console.WriteLine("S7CommPlusConnection - Legitimate: Non-TLS legacy PLC requires password protection which needs TLS or OPC UA.");
+                return S7Consts.errCliAccessDenied;
+            }
+
             var reVersions = new Regex(
                 @"^[^;]*;[^;]*[17]\s?(\d{3}).*;[VS](\d{1,2}\.\d+)$",
                 RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase
@@ -35,8 +85,8 @@ namespace S7CommPlusDriver
             Match m = reVersions.Match(sessionVersionPAOMString);
             if (!m.Success)
             {
-                Console.WriteLine("S7CommPlusConnection - Legitimate: Could not extract firmware version!");
-                return S7Consts.errCliFirmwareNotSupported;
+                Console.WriteLine("S7CommPlusConnection - Legitimate: Could not extract firmware version, trying modern login.");
+                return legitimateNew(password, username);
             }
             string deviceVersion = m.Groups[1].Value;   // e.g., "672"
             string firmwareVersion = m.Groups[2].Value; // e.g., "21.9"
@@ -59,7 +109,7 @@ namespace S7CommPlusDriver
             {
                 if (fwVerNo < 209)
                 {
-                    Console.WriteLine("S7CommPlusConnection - Legitimate: Firmware version is not supported!");
+                    Console.WriteLine("S7CommPlusConnection - Legitimate: Firmware version is not supported for TLS password auth!");
                     return S7Consts.errCliFirmwareNotSupported;
                 }
                 if (fwVerNo < 301)
@@ -75,7 +125,7 @@ namespace S7CommPlusDriver
             {
                 if (fwVerNo < 403)
                 {
-                    Console.WriteLine("S7CommPlusConnection - Legitimate: Firmware version is not supported!");
+                    Console.WriteLine("S7CommPlusConnection - Legitimate: Firmware version is not supported for TLS password auth!");
                     return S7Consts.errCliFirmwareNotSupported;
                 }
                 if (fwVerNo < 407)
@@ -87,66 +137,22 @@ namespace S7CommPlusDriver
             {
                 if (fwVerNo < 2109)
                 {
-                    Console.WriteLine("S7CommPlusConnection - Legitimate: Firmware version is not supported!");
+                    Console.WriteLine("S7CommPlusConnection - Legitimate: Firmware version is not supported for TLS password auth!");
                     return S7Consts.errCliFirmwareNotSupported;
                 }
                 legacyLegitimation = true;
             }
             else
             {
-                Console.WriteLine("S7CommPlusConnection - Legitimate: Device version is not supported!");
-                return S7Consts.errCliDeviceNotSupported;
+                // Future / unknown order code on TLS: default to modern user/password login
+                legacyLegitimation = false;
             }
 
-            // Get current protection level
-            var getVarSubstreamedReq = new GetVarSubstreamedRequest(ProtocolVersion.V2);
-            getVarSubstreamedReq.InObjectId = m_SessionId;
-            getVarSubstreamedReq.SessionId = m_SessionId;
-            getVarSubstreamedReq.Address = Ids.EffectiveProtectionLevel;
-            int res = SendS7plusFunctionObject(getVarSubstreamedReq);
-            if (res != 0)
+            if (legacyLegitimation)
             {
-                m_client.Disconnect();
-                return res;
+                return legitimateLegacy(password);
             }
-            m_LastError = 0;
-            WaitForNewS7plusReceived(m_ReadTimeout);
-            if (m_LastError != 0)
-            {
-                m_client.Disconnect();
-                return m_LastError;
-            }
-
-            var getVarSubstreamedRes = GetVarSubstreamedResponse.DeserializeFromPdu(m_ReceivedPDU);
-            if (getVarSubstreamedRes == null)
-            {
-                Console.WriteLine("S7CommPlusConnection - Legitimate: GetVarSubstreamedResponse with Error!");
-                m_client.Disconnect();
-                return S7Consts.errIsoInvalidPDU;
-            }
-
-            // Check access level
-            UInt32 accessLevel = (getVarSubstreamedRes.Value as ValueUDInt).GetValue();
-            EffectiveAccessLevel = accessLevel;
-            if (accessLevel > AccessLevel.FullAccess && password != "")
-            {
-                // Legitimate
-                if (legacyLegitimation)
-                {
-                    return legitimateLegacy(password);
-                }
-                else
-                {
-                    return legitimateNew(password, username);
-                }
-
-            }
-            else if (accessLevel > AccessLevel.FullAccess)
-            {
-                Console.WriteLine("S7CommPlusConnection - Legitimate: Warning: Access level is not fullaccess but no password set!");
-            }
-
-            return 0;
+            return legitimateNew(password, username);
         }
 
         /// <summary>

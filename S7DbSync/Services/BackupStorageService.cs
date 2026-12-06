@@ -77,7 +77,7 @@ public sealed class BackupStorageService
         }
         snapshot.Crc32 = ComputeSymbolicCrc32(snapshot);
 
-        string fileName = BuildBackupFileName(snapshot.PlcIp, snapshot.DbNumber, snapshot.Timestamp, isPreWrite, ".json");
+        string fileName = BuildBackupFileName(snapshot.PlcIp, snapshot.DbNumber, snapshot.DbSymbolName, snapshot.Timestamp, isPreWrite, ".json");
         string fullPath = Path.Combine(BackupsDirectory, fileName);
 
         string json = JsonSerializer.Serialize(snapshot, WriteJsonOptions);
@@ -98,7 +98,7 @@ public sealed class BackupStorageService
         meta.Crc32 = ComputeRawCrc32(rawData);
         meta.Items = new List<BackupItemRecord>();
 
-        string binName = BuildBackupFileName(meta.PlcIp, meta.DbNumber, meta.Timestamp, isPreWrite, ".bin");
+        string binName = BuildBackupFileName(meta.PlcIp, meta.DbNumber, meta.DbSymbolName, meta.Timestamp, isPreWrite, ".bin");
         string binPath = Path.Combine(BackupsDirectory, binName);
         string metaPath = Path.ChangeExtension(binPath, ".meta.json");
 
@@ -145,9 +145,9 @@ public sealed class BackupStorageService
             throw new InvalidDataException("备份文件缺少 schemaVersion 字段，不是有效的 S7-DB-Sync 备份文件。");
         }
 
-        if (snapshot.DbNumber <= 0)
+        if (snapshot.DbNumber <= 0 && string.IsNullOrWhiteSpace(snapshot.DbSymbolName))
         {
-            throw new InvalidDataException("备份文件中的 dbNumber 无效。");
+            throw new InvalidDataException("备份文件中的 dbNumber 与 dbSymbolName 均无效。");
         }
 
         string expectedCrc = ComputeSymbolicCrc32(snapshot);
@@ -298,6 +298,8 @@ public sealed class BackupStorageService
             Slot = config.Slot,
             Username = config.Username?.Trim() ?? string.Empty,
             RawByteLength = Math.Max(0, config.RawByteLength),
+            OpcUaPort = config.OpcUaPort > 0 ? config.OpcUaPort : 4840,
+            OpcUaSecurityPolicy = string.IsNullOrWhiteSpace(config.OpcUaSecurityPolicy) ? "Auto" : config.OpcUaSecurityPolicy,
             LastUsedAt = DateTimeOffset.Now
         });
 
@@ -348,7 +350,9 @@ public sealed class BackupStorageService
                 LastRack = latest.Rack,
                 LastSlot = latest.Slot,
                 LastUsername = latest.Username,
-                LastRawByteLength = latest.RawByteLength
+                LastRawByteLength = latest.RawByteLength,
+                LastOpcUaPort = latest.OpcUaPort > 0 ? latest.OpcUaPort : 4840,
+                LastOpcUaSecurityPolicy = string.IsNullOrWhiteSpace(latest.OpcUaSecurityPolicy) ? "Auto" : latest.OpcUaSecurityPolicy
             };
         }
 
@@ -368,12 +372,26 @@ public sealed class BackupStorageService
         }
     }
 
-    private static string BuildBackupFileName(string plcIp, int dbNumber, DateTimeOffset ts, bool isPreWrite, string ext)
+    private static string BuildBackupFileName(string plcIp, int dbNumber, string? dbSymbolName, DateTimeOffset ts, bool isPreWrite, string ext)
     {
         string safeIp = string.IsNullOrWhiteSpace(plcIp)
             ? "unknown"
             : plcIp.Trim().Replace(':', '_').Replace('/', '_').Replace('\\', '_');
+        string dbPart = dbNumber > 0
+            ? $"DB{dbNumber}"
+            : SanitizeFileNameSegment(string.IsNullOrWhiteSpace(dbSymbolName) ? "DB0" : dbSymbolName);
         string suffix = isPreWrite ? "_PreWrite" : string.Empty;
-        return $"{safeIp}_DB{dbNumber}_{ts:yyyyMMdd_HHmmss}{suffix}{ext}";
+        return $"{safeIp}_{dbPart}_{ts:yyyyMMdd_HHmmss}{suffix}{ext}";
+    }
+
+    private static string SanitizeFileNameSegment(string raw)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var sb = new StringBuilder(raw.Length);
+        foreach (char c in raw.Trim())
+        {
+            sb.Append(Array.IndexOf(invalid, c) >= 0 || c == ' ' ? '_' : c);
+        }
+        return sb.Length > 0 ? sb.ToString() : "DB";
     }
 }

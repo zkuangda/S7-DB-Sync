@@ -18,6 +18,10 @@ public sealed class BackupItemRecord
     [JsonPropertyName("softdatatypeId")]
     public int SoftdatatypeId { get; set; }
 
+    [JsonPropertyName("offset")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OffsetDisplay { get; set; }
+
     [JsonPropertyName("valueText")]
     public string ValueText { get; set; } = string.Empty;
 
@@ -51,6 +55,10 @@ public sealed class BackupSnapshot
     [JsonPropertyName("dbNumber")]
     public int DbNumber { get; set; }
 
+    [JsonPropertyName("dbSymbolName")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DbSymbolName { get; set; }
+
     [JsonPropertyName("isOptimized")]
     public bool IsOptimized { get; set; }
 
@@ -62,6 +70,11 @@ public sealed class BackupSnapshot
 
     [JsonPropertyName("items")]
     public List<BackupItemRecord> Items { get; set; } = new();
+
+    [JsonIgnore]
+    public string TargetKey => DbNumber > 0
+        ? $"DB{DbNumber}"
+        : (string.IsNullOrWhiteSpace(DbSymbolName) ? "DB0" : DbSymbolName.Trim());
 }
 
 public sealed class LoadedBackupResult

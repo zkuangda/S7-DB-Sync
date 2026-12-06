@@ -32,12 +32,22 @@ public sealed class SymbolicSyncService
         Action<string>? log = null,
         CancellationToken ct = default)
     {
-        log?.Invoke($"正在定向浏览并读取 DB{dbNumber} 符号变量...");
-        var readResult = await client.ReadDbAsync(dbNumber, ct);
+        return await ReadAndBackupTargetAsync(client, DbTarget.FromNumber(dbNumber), log, ct);
+    }
+
+    public async Task<(BackupSnapshot Snapshot, List<SymbolicVariableItem> GridItems, string BackupFilePath)> ReadAndBackupTargetAsync(
+        IS7SymbolicClient client,
+        DbTarget target,
+        Action<string>? log = null,
+        CancellationToken ct = default)
+    {
+        log?.Invoke($"正在定向浏览并读取 {target.DisplayText} 符号变量（{client.ProtocolKey}）...");
+        var readResult = await client.ReadTargetAsync(target, ct);
 
         var snapshot = BuildSnapshotFromOnline(client, readResult, backupTag: "ManualRead");
         string savedPath = await _storage.SaveSymbolicBackupAsync(snapshot, isPreWrite: false, ct);
-        log?.Invoke($"DB{dbNumber} 读取完成：{readResult.Tags.Count} 个变量，已自动落盘备份至 {savedPath} (CRC32={snapshot.Crc32})");
+        string optLabel = readResult.IsOptimized ? "优化/符号块" : "非优化DB块(含偏移)";
+        log?.Invoke($"{readResult.TargetKey}（{readResult.DbSymbolName}，{optLabel}）读取完成：{readResult.Tags.Count} 个变量，已自动落盘备份至 {savedPath} (CRC32={snapshot.Crc32})");
 
         var gridItems = new List<SymbolicVariableItem>(readResult.Tags.Count);
         foreach (var t in readResult.Tags)
@@ -45,10 +55,12 @@ public sealed class SymbolicSyncService
             gridItems.Add(new SymbolicVariableItem
             {
                 Selected = false,
-                DbNumber = dbNumber,
+                DbNumber = readResult.DbNumber,
+                DbSymbolName = readResult.DbSymbolName,
                 Path = t.Path,
                 AccessSequence = t.AccessSequence,
                 TypeName = t.TypeName,
+                OffsetDisplay = t.OffsetDisplay,
                 DatatypeId = t.DatatypeId,
                 SoftdatatypeId = t.SoftdatatypeId,
                 BackupValueText = t.ValueText,
@@ -94,8 +106,10 @@ public sealed class SymbolicSyncService
                 {
                     Selected = false,
                     DbNumber = backup.DbNumber,
+                    DbSymbolName = backup.DbSymbolName ?? online.DbSymbolName,
                     Path = bItem.Path,
                     TypeName = bItem.TypeName,
+                    OffsetDisplay = bItem.OffsetDisplay ?? string.Empty,
                     DatatypeId = bItem.DatatypeId,
                     SoftdatatypeId = bItem.SoftdatatypeId,
                     BackupValueText = bItem.ValueText,
@@ -107,15 +121,21 @@ public sealed class SymbolicSyncService
                 continue;
             }
 
+            string resolvedOffset = !string.IsNullOrWhiteSpace(oTag.OffsetDisplay)
+                ? oTag.OffsetDisplay
+                : (bItem.OffsetDisplay ?? string.Empty);
+
             if (!oTag.IsSupported)
             {
                 result.Add(new SymbolicVariableItem
                 {
                     Selected = false,
                     DbNumber = backup.DbNumber,
+                    DbSymbolName = backup.DbSymbolName ?? online.DbSymbolName,
                     Path = bItem.Path,
                     AccessSequence = oTag.AccessSequence,
                     TypeName = bItem.TypeName,
+                    OffsetDisplay = resolvedOffset,
                     DatatypeId = bItem.DatatypeId,
                     SoftdatatypeId = bItem.SoftdatatypeId,
                     BackupValueText = bItem.ValueText,
@@ -136,9 +156,11 @@ public sealed class SymbolicSyncService
                 {
                     Selected = false,
                     DbNumber = backup.DbNumber,
+                    DbSymbolName = backup.DbSymbolName ?? online.DbSymbolName,
                     Path = bItem.Path,
                     AccessSequence = oTag.AccessSequence,
                     TypeName = $"{bItem.TypeName} → {oTag.TypeName}",
+                    OffsetDisplay = resolvedOffset,
                     DatatypeId = bItem.DatatypeId,
                     SoftdatatypeId = bItem.SoftdatatypeId,
                     BackupValueText = bItem.ValueText,
@@ -154,13 +176,20 @@ public sealed class SymbolicSyncService
             }
 
             bool valuesEqual = AreValuesEqual(bItem.RawBase64, oTag.RawBase64, bItem.ValueText, oTag.ValueText);
+            string offsetShiftNote = !string.IsNullOrWhiteSpace(bItem.OffsetDisplay) &&
+                                     !string.IsNullOrWhiteSpace(oTag.OffsetDisplay) &&
+                                     !string.Equals(bItem.OffsetDisplay, oTag.OffsetDisplay, StringComparison.Ordinal)
+                ? $"（非优化偏移已从 {bItem.OffsetDisplay} 移至 {oTag.OffsetDisplay}，按符号精准恢复）"
+                : string.Empty;
             result.Add(new SymbolicVariableItem
             {
                 Selected = !valuesEqual, // Default diff-only selection
                 DbNumber = backup.DbNumber,
+                DbSymbolName = backup.DbSymbolName ?? online.DbSymbolName,
                 Path = bItem.Path,
                 AccessSequence = oTag.AccessSequence,
                 TypeName = bItem.TypeName,
+                OffsetDisplay = resolvedOffset,
                 DatatypeId = bItem.DatatypeId,
                 SoftdatatypeId = bItem.SoftdatatypeId,
                 BackupValueText = bItem.ValueText,
@@ -170,7 +199,9 @@ public sealed class SymbolicSyncService
                 OnlineSoftdatatypeId = oTag.SoftdatatypeId,
                 OnlineTypeName = oTag.TypeName,
                 Status = valuesEqual ? DiffStatus.Unchanged : DiffStatus.Modified,
-                StatusDetail = valuesEqual ? "备份值与当前在线值完全一致，自动差量跳过" : "存在值差异且路径与类型精准匹配，待写回"
+                StatusDetail = valuesEqual
+                    ? $"备份值与当前在线值完全一致，自动差量跳过{offsetShiftNote}"
+                    : $"存在值差异且路径与类型精准匹配，待写回{offsetShiftNote}"
             });
         }
 
@@ -182,9 +213,11 @@ public sealed class SymbolicSyncService
             {
                 Selected = false,
                 DbNumber = online.DbNumber,
+                DbSymbolName = online.DbSymbolName,
                 Path = oTag.Path,
                 AccessSequence = oTag.AccessSequence,
                 TypeName = oTag.TypeName,
+                OffsetDisplay = oTag.OffsetDisplay,
                 DatatypeId = oTag.DatatypeId,
                 SoftdatatypeId = oTag.SoftdatatypeId,
                 BackupValueText = "—",
@@ -200,9 +233,26 @@ public sealed class SymbolicSyncService
         return result;
     }
 
-    public async Task<SymbolicSyncSummary> ExecuteRestoreAsync(
+    public Task<SymbolicSyncSummary> ExecuteRestoreAsync(
         IS7SymbolicClient client,
         IReadOnlyDictionary<int, SymbolicDbReadResult> currentOnlineByDb,
+        List<SymbolicVariableItem> items,
+        bool dryRun,
+        int maxBatchSize = 150,
+        IProgress<(int done, int total, string message)>? progress = null,
+        Action<string>? log = null,
+        CancellationToken ct = default)
+    {
+        var keyed = currentOnlineByDb.ToDictionary(
+            kv => kv.Value.TargetKey,
+            kv => kv.Value,
+            StringComparer.OrdinalIgnoreCase);
+        return ExecuteRestoreByTargetAsync(client, keyed, items, dryRun, maxBatchSize, progress, log, ct);
+    }
+
+    public async Task<SymbolicSyncSummary> ExecuteRestoreByTargetAsync(
+        IS7SymbolicClient client,
+        IReadOnlyDictionary<string, SymbolicDbReadResult> currentOnlineByTarget,
         List<SymbolicVariableItem> items,
         bool dryRun,
         int maxBatchSize = 150,
@@ -219,13 +269,13 @@ public sealed class SymbolicSyncService
         }
 
         // Defense 5: Always take a silent _PreWrite snapshot of current online DB state BEFORE any write (including Dry-Run)
-        foreach (var kv in currentOnlineByDb.OrderBy(k => k.Key))
+        foreach (var kv in currentOnlineByTarget.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
         {
             ct.ThrowIfCancellationRequested();
             var preSnap = BuildSnapshotFromOnline(client, kv.Value, backupTag: "PreWrite");
             string prePath = await _storage.SaveSymbolicBackupAsync(preSnap, isPreWrite: true, ct);
             summary.PreWriteBackupPaths.Add(prePath);
-            Log($"[防线5·写前留底] 已静默快照 DB{kv.Key} 当前在线值 → {prePath} (CRC32={preSnap.Crc32})");
+            Log($"[防线5·写前留底] 已静默快照 {kv.Key} 当前在线值 → {prePath} (CRC32={preSnap.Crc32})");
         }
 
         // Partition selected writable items vs skipped items
@@ -305,18 +355,27 @@ public sealed class SymbolicSyncService
             progress?.Report((processed, toWrite.Count, $"正在写回 ({processed}/{toWrite.Count})"));
         }
 
-        // Defense 6: Read-back verification per touched DB
-        var touchedDbs = writtenItems.Select(x => x.DbNumber).Distinct().OrderBy(x => x).ToList();
-        foreach (int dbNum in touchedDbs)
+        // Defense 6: Read-back verification per touched DB (numeric or symbolic)
+        var touchedTargets = writtenItems
+            .GroupBy(x => x.TargetKey, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (var group in touchedTargets)
         {
             ct.ThrowIfCancellationRequested();
-            progress?.Report((toWrite.Count, toWrite.Count, $"正在回读校验 DB{dbNum}..."));
-            Log($"[防线6·回读校验] 正在重新读取 DB{dbNum} 验证写入结果...");
+            var sample = group.First();
+            DbTarget readTarget = sample.DbNumber > 0
+                ? DbTarget.FromNumber(sample.DbNumber)
+                : DbTarget.FromSymbol(sample.DbSymbolName);
 
-            var postRead = await client.ReadDbAsync(dbNum, ct);
+            progress?.Report((toWrite.Count, toWrite.Count, $"正在回读校验 {group.Key}..."));
+            Log($"[防线6·回读校验] 正在重新读取 {group.Key} 验证写入结果...");
+
+            var postRead = await client.ReadTargetAsync(readTarget, ct);
             var postMap = postRead.Tags.ToDictionary(t => t.Path, StringComparer.Ordinal);
 
-            foreach (var item in writtenItems.Where(w => w.DbNumber == dbNum))
+            foreach (var item in group)
             {
                 if (postMap.TryGetValue(item.Path, out var postTag))
                 {
@@ -445,6 +504,13 @@ public sealed class SymbolicSyncService
         }
     }
 
+    public static bool AreBackupAndClientCompatible(string backupProtocol, string clientProtocol)
+    {
+        bool backupIsOpcUa = string.Equals(backupProtocol, "OpcUa", StringComparison.OrdinalIgnoreCase);
+        bool clientIsOpcUa = string.Equals(clientProtocol, "OpcUa", StringComparison.OrdinalIgnoreCase);
+        return backupIsOpcUa == clientIsOpcUa;
+    }
+
     public static BackupSnapshot BuildSnapshotFromOnline(IS7SymbolicClient client, SymbolicDbReadResult online, string backupTag)
     {
         var snap = new BackupSnapshot
@@ -453,10 +519,11 @@ public sealed class SymbolicSyncService
             BackupTag = backupTag,
             Timestamp = DateTimeOffset.Now,
             PlcIp = client.Ip,
-            Protocol = "S7CommPlus",
+            Protocol = client.ProtocolKey,
             CpuInfo = client.CpuInfo,
             CpuSerial = client.CpuSerial,
             DbNumber = online.DbNumber,
+            DbSymbolName = string.IsNullOrWhiteSpace(online.DbSymbolName) ? null : online.DbSymbolName,
             IsOptimized = online.IsOptimized,
             ByteLength = 0,
             Items = new List<BackupItemRecord>()
@@ -471,6 +538,7 @@ public sealed class SymbolicSyncService
                 TypeName = tag.TypeName,
                 DatatypeId = tag.DatatypeId,
                 SoftdatatypeId = tag.SoftdatatypeId,
+                OffsetDisplay = string.IsNullOrWhiteSpace(tag.OffsetDisplay) ? null : tag.OffsetDisplay,
                 ValueText = tag.ValueText,
                 RawBase64 = tag.RawBase64
             });

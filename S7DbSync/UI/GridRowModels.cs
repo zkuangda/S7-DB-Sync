@@ -34,9 +34,10 @@ public sealed class SymbolicGridRow
         }
     }
 
-    public string DbTag => $"DB{Source.DbNumber}";
+    public string DbTag => Source.TargetKey;
     public string Path => Source.Path;
     public string TypeName => Source.TypeName;
+    public string OffsetDisplay => string.IsNullOrWhiteSpace(Source.OffsetDisplay) ? "—" : Source.OffsetDisplay;
     public string BackupValueText => Source.BackupValueText;
     public string OnlineValueText => Source.OnlineValueText;
     public CellTag StatusTag => CreateStatusTag(Source.Status);

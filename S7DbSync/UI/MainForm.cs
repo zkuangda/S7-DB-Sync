@@ -30,9 +30,9 @@ public sealed class MainForm : Form
     private bool _suppressHistoryFill;
     private List<RecentHistoryItem> _recentHistory = new();
 
-    // Symbolic state
-    private readonly Dictionary<int, BackupSnapshot> _symbolicBackups = new();
-    private readonly Dictionary<int, SymbolicDbReadResult> _lastOnlineSymbolicByDb = new();
+    // Symbolic state (keyed by TargetKey: e.g. "DB100" or OPC UA symbolic DB name "RecipeDB")
+    private readonly Dictionary<string, BackupSnapshot> _symbolicBackups = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, SymbolicDbReadResult> _lastOnlineSymbolicByTarget = new(StringComparer.OrdinalIgnoreCase);
     private List<SymbolicVariableItem> _allSymbolicItems = new();
     private List<SymbolicVariableItem> _filteredSymbolicItems = new();
 
@@ -66,8 +66,12 @@ public sealed class MainForm : Form
     private AntdUI.Input _txtUser = null!;
     private AntdUI.Input _txtPass = null!;
     private AntdUI.Input _txtByteLen = null!;
+    private AntdUI.Input _txtOpcUaPort = null!;
+    private AntdUI.Select _cmbOpcUaPolicy = null!;
+    private System.Windows.Forms.Label _lblProtocolHint = null!;
 
     private AntdUI.Button _btnRead = null!;
+    private AntdUI.Button _btnBrowseDbs = null!;
     private AntdUI.Button _btnCompareWrite = null!;
     private AntdUI.Button _btnLoadBackup = null!;
     private AntdUI.Button _btnCancel = null!;
@@ -127,8 +131,8 @@ public sealed class MainForm : Form
         SuspendLayout();
 
         Text = "S7-DB-Sync - 西门子 PLC DB 块无扰备份与恢复工具";
-        ClientSize = new Size(1060, 680);
-        MinimumSize = new Size(820, 520);
+        ClientSize = new Size(1120, 700);
+        MinimumSize = new Size(880, 540);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Microsoft YaHei UI", 9f);
 
@@ -175,26 +179,30 @@ public sealed class MainForm : Form
         };
         row1.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         row1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));        // 0: label IP
-        row1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32));     // 1: IP input
+        row1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));     // 1: IP input
         row1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));        // 2: label DB
-        row1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30));     // 3: DB input
+        row1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));     // 3: DB input
         row1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));        // 4: label proto
-        row1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));     // 5: proto select
+        row1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));     // 5: proto select
         row1.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));   // 6: Advanced btn
         row1.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 82));    // 7: Theme btn
 
-        _cmbIp = CreateSelect(isDropdownOnly: false, placeholder: "PLC IP (如 192.168.0.1)");
+        _cmbIp = CreateSelect(isDropdownOnly: false, placeholder: "PLC IP 或 opc.tcp://...");
         _cmbIp.Text = "192.168.0.1";
         _cmbIp.SelectedIndexChanged += OnRecentIpSelected;
 
-        _txtDbExpr = CreateInput("100 / 100,101 / 100-103");
+        _txtDbExpr = CreateInput("100 / 100-103 / DB符号名");
         _txtDbExpr.Text = "100";
 
         _cmbProtocol = CreateSelect(isDropdownOnly: true);
-        _cmbProtocol.Items.Add("智能自动识别 (4档阶梯)");
-        _cmbProtocol.Items.Add("符号模式 (S7CommPlus)");
-        _cmbProtocol.Items.Add("原始字节模式 (S7netplus)");
+        _cmbProtocol.MaxCount = ProtocolModeCatalog.All.Count + 2;
+        _cmbProtocol.ListAutoWidth = true;
+        foreach (var opt in ProtocolModeCatalog.All)
+        {
+            _cmbProtocol.Items.Add(opt.DisplayName);
+        }
         _cmbProtocol.SelectedIndex = 0;
+        _cmbProtocol.SelectedIndexChanged += (_, _) => OnProtocolSelectionChanged();
 
         _btnAdvanced = CreateButton("高级设置 ▾", TTypeMini.Default);
         _btnAdvanced.Click += (_, _) => ToggleAdvancedPanel();
@@ -205,74 +213,130 @@ public sealed class MainForm : Form
 
         row1.Controls.Add(MakeFieldLabel("PLC IP"), 0, 0);
         row1.Controls.Add(_cmbIp, 1, 0);
-        row1.Controls.Add(MakeFieldLabel("DB 号"), 2, 0);
+        row1.Controls.Add(MakeFieldLabel("DB/符号"), 2, 0);
         row1.Controls.Add(_txtDbExpr, 3, 0);
         row1.Controls.Add(MakeFieldLabel("协议"), 4, 0);
         row1.Controls.Add(_cmbProtocol, 5, 0);
         row1.Controls.Add(_btnAdvanced, 6, 0);
         row1.Controls.Add(_btnTheme, 7, 0);
 
-        // Collapsible Row 1b: Advanced Settings
+        // Collapsible Row 1b: Advanced Settings (2 clean rows: Classic/Auth + OPC UA/Protocol Hint)
         _advancedRow = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 38,
+            Height = 74,
             Visible = false,
-            ColumnCount = 10,
-            RowCount = 1,
+            ColumnCount = 1,
+            RowCount = 2,
             Padding = new Padding(4, 3, 4, 3),
             Margin = new Padding(0, 2, 0, 4)
         };
-        _advancedRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // Rack lbl
-        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70)); // Rack
-        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // Slot lbl
-        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 70)); // Slot
-        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // User lbl
-        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 35));  // User
-        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // Pass lbl
-        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 35));  // Pass
-        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // ByteLen lbl
-        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30));  // ByteLen
+        _advancedRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _advancedRow.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        _advancedRow.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+
+        var advRow1 = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 10,
+            RowCount = 1,
+            Margin = new Padding(0, 0, 0, 2)
+        };
+        advRow1.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        advRow1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // Rack lbl
+        advRow1.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 66)); // Rack
+        advRow1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // Slot lbl
+        advRow1.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 66)); // Slot
+        advRow1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // User lbl
+        advRow1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 36));  // User
+        advRow1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // Pass lbl
+        advRow1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 36));  // Pass
+        advRow1.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // ByteLen lbl
+        advRow1.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));  // ByteLen
 
         _txtRack = CreateInput("自动");
         _txtSlot = CreateInput("自动");
-        _txtUser = CreateInput("用户名 (可选)");
-        _txtPass = CreateInput("CPU 密码 (可选)");
+        _txtUser = CreateInput("用户名 (S7CommPlus/OPC UA)");
+        _txtPass = CreateInput("密码 (S7/300/400/OPC UA)");
         _txtPass.UseSystemPasswordChar = true;
         _txtByteLen = CreateInput("0 = 自动探测");
         _txtByteLen.Text = "0";
         _txtByteLen.Margin = new Padding(0, 1, 0, 1);
 
-        _advancedRow.Controls.Add(MakeFieldLabel("Rack"), 0, 0);
-        _advancedRow.Controls.Add(_txtRack, 1, 0);
-        _advancedRow.Controls.Add(MakeFieldLabel("Slot"), 2, 0);
-        _advancedRow.Controls.Add(_txtSlot, 3, 0);
-        _advancedRow.Controls.Add(MakeFieldLabel("用户名"), 4, 0);
-        _advancedRow.Controls.Add(_txtUser, 5, 0);
-        _advancedRow.Controls.Add(MakeFieldLabel("密码"), 6, 0);
-        _advancedRow.Controls.Add(_txtPass, 7, 0);
-        _advancedRow.Controls.Add(MakeFieldLabel("字节数(原始)"), 8, 0);
-        _advancedRow.Controls.Add(_txtByteLen, 9, 0);
+        advRow1.Controls.Add(MakeFieldLabel("Rack"), 0, 0);
+        advRow1.Controls.Add(_txtRack, 1, 0);
+        advRow1.Controls.Add(MakeFieldLabel("Slot"), 2, 0);
+        advRow1.Controls.Add(_txtSlot, 3, 0);
+        advRow1.Controls.Add(MakeFieldLabel("用户名"), 4, 0);
+        advRow1.Controls.Add(_txtUser, 5, 0);
+        advRow1.Controls.Add(MakeFieldLabel("密码"), 6, 0);
+        advRow1.Controls.Add(_txtPass, 7, 0);
+        advRow1.Controls.Add(MakeFieldLabel("字节数(原始)"), 8, 0);
+        advRow1.Controls.Add(_txtByteLen, 9, 0);
+
+        var advRow2 = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 5,
+            RowCount = 1,
+            Margin = new Padding(0, 2, 0, 0)
+        };
+        advRow2.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        advRow2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // OPC UA Port lbl
+        advRow2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 80));  // OPC UA Port
+        advRow2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // OPC UA Policy lbl
+        advRow2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146)); // OPC UA Policy
+        advRow2.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));  // Protocol hint
+
+        _txtOpcUaPort = CreateInput("4840");
+        _txtOpcUaPort.Text = "4840";
+
+        _cmbOpcUaPolicy = CreateSelect(isDropdownOnly: true);
+        _cmbOpcUaPolicy.Items.Add("自动协商 (Auto)");
+        _cmbOpcUaPolicy.Items.Add("无加密 (None)");
+        _cmbOpcUaPolicy.Items.Add("签名加密 (Secure)");
+        _cmbOpcUaPolicy.SelectedIndex = 0;
+
+        _lblProtocolHint = new System.Windows.Forms.Label
+        {
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            AutoEllipsis = true,
+            Padding = new Padding(6, 0, 0, 0),
+            Text = ProtocolModeCatalog.All[0].ShortHint
+        };
+
+        advRow2.Controls.Add(MakeFieldLabel("OPC UA端口"), 0, 0);
+        advRow2.Controls.Add(_txtOpcUaPort, 1, 0);
+        advRow2.Controls.Add(MakeFieldLabel("安全策略"), 2, 0);
+        advRow2.Controls.Add(_cmbOpcUaPolicy, 3, 0);
+        advRow2.Controls.Add(_lblProtocolHint, 4, 0);
+
+        _advancedRow.Controls.Add(advRow1, 0, 0);
+        _advancedRow.Controls.Add(advRow2, 0, 1);
 
         // Row 2: Main Action Buttons + Dry-Run Checkbox on Right
         var row2 = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 6,
+            ColumnCount = 7,
             RowCount = 1,
             Margin = new Padding(0, 2, 0, 0)
         };
         row2.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 128)); // Read
-        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 196)); // Compare & Write
-        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 124)); // Load backup
-        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));  // Cancel
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 122)); // Read
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));  // Browse DBs
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 192)); // Compare & Write
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120)); // Load backup
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));  // Cancel
         row2.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));  // Spacer
         row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // Dry-Run checkbox
 
         _btnRead = CreateButton("① 一键读取", TTypeMini.Primary);
         _btnRead.Click += async (_, _) => await RunReadWorkflowAsync();
+
+        _btnBrowseDbs = CreateButton("浏览 DB", TTypeMini.Default);
+        _btnBrowseDbs.Click += async (_, _) => await RunBrowseDbsWorkflowAsync();
 
         _btnCompareWrite = CreateButton("② 对比在线值并写回", TTypeMini.Default);
         _btnCompareWrite.Enabled = false;
@@ -295,11 +359,12 @@ public sealed class MainForm : Form
         _chkDryRun.CheckedChanged += (_, _) => UpdateDryRunVisuals();
 
         row2.Controls.Add(_btnRead, 0, 0);
-        row2.Controls.Add(_btnCompareWrite, 1, 0);
-        row2.Controls.Add(_btnLoadBackup, 2, 0);
-        row2.Controls.Add(_btnCancel, 3, 0);
-        row2.Controls.Add(new System.Windows.Forms.Panel { Dock = DockStyle.Fill }, 4, 0);
-        row2.Controls.Add(_chkDryRun, 5, 0);
+        row2.Controls.Add(_btnBrowseDbs, 1, 0);
+        row2.Controls.Add(_btnCompareWrite, 2, 0);
+        row2.Controls.Add(_btnLoadBackup, 3, 0);
+        row2.Controls.Add(_btnCancel, 4, 0);
+        row2.Controls.Add(new System.Windows.Forms.Panel { Dock = DockStyle.Fill }, 5, 0);
+        row2.Controls.Add(_chkDryRun, 6, 0);
 
         _topArea.Controls.Add(row1, 0, 0);
         _topArea.Controls.Add(_advancedRow, 0, 1);
@@ -344,7 +409,7 @@ public sealed class MainForm : Form
         _filterToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));  // Spacer
         _filterToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // Raw DB picker
 
-        _txtSearch = CreateInput("搜索变量路径、类型或字节偏移 (+0010)...");
+        _txtSearch = CreateInput("搜索变量路径、类型、非优化偏移 (DBD16 / DBX0.0) 或 Hex 偏移 (+0010)...");
         _txtSearch.AllowClear = true;
         _txtSearch.TextChanged += (_, _) =>
         {
@@ -435,11 +500,12 @@ public sealed class MainForm : Form
             RowHeightHeader = 34
         };
         _symbolicTable.Columns.Add(new ColumnCheck("Selected") { Width = "44" });
-        _symbolicTable.Columns.Add(new Column("DbTag", "DB号", ColumnAlign.Center) { Width = "68" });
+        _symbolicTable.Columns.Add(new Column("DbTag", "DB", ColumnAlign.Center) { Width = "84" });
         _symbolicTable.Columns.Add(new Column("Path", "变量完整路径", ColumnAlign.Left) { MinWidth = "200" });
         _symbolicTable.Columns.Add(new Column("TypeName", "数据类型", ColumnAlign.Center) { Width = "90" });
-        _symbolicTable.Columns.Add(new Column("BackupValueText", "备份快照值", ColumnAlign.Left) { Width = "125" });
-        _symbolicTable.Columns.Add(new Column("OnlineValueText", "PLC当前在线值", ColumnAlign.Left) { Width = "125" });
+        _symbolicTable.Columns.Add(new Column("OffsetDisplay", "偏移/模式", ColumnAlign.Center) { Width = "88" });
+        _symbolicTable.Columns.Add(new Column("BackupValueText", "备份快照值", ColumnAlign.Left) { Width = "120" });
+        _symbolicTable.Columns.Add(new Column("OnlineValueText", "PLC当前在线值", ColumnAlign.Left) { Width = "120" });
         _symbolicTable.Columns.Add(new Column("StatusTag", "执行状态", ColumnAlign.Center) { Width = "145" });
         _symbolicTable.Columns.Add(new Column("StatusDetail", "详细说明", ColumnAlign.Left) { MinWidth = "140", Ellipsis = true });
         _symbolicTable.CheckedChanged += (_, _) => UpdateStatsSummary();
@@ -715,6 +781,8 @@ public sealed class MainForm : Form
     private static AntdUI.Select CreateSelect(bool isDropdownOnly, string placeholder = "") => new()
     {
         List = isDropdownOnly,
+        MaxCount = 10,
+        ListAutoWidth = true,
         PlaceholderText = placeholder,
         Dock = DockStyle.Fill,
         WaveSize = 0,
@@ -784,6 +852,7 @@ public sealed class MainForm : Form
         _decoderBar.BackColor = bgSubtle;
 
         _lblStats.ForeColor = textSecondary;
+        _lblProtocolHint.ForeColor = textSecondary;
         _txtLog.BackColor = bgSubtle;
         _txtLog.ForeColor = textPrimary;
 
@@ -809,9 +878,13 @@ public sealed class MainForm : Form
         {
             _lblProtocolBadge.ForeColor = dark ? Color.FromArgb(255, 120, 117) : Color.FromArgb(207, 19, 34);
         }
-        else if (probe.ActiveProtocol == ActiveProtocolKind.S7CommPlus)
+        else if (probe.ActiveProtocol is ActiveProtocolKind.S7CommPlus or ActiveProtocolKind.S7CommPlusLegacy)
         {
             _lblProtocolBadge.ForeColor = dark ? Color.FromArgb(115, 209, 61) : Color.FromArgb(56, 158, 13);
+        }
+        else if (probe.ActiveProtocol == ActiveProtocolKind.OpcUa)
+        {
+            _lblProtocolBadge.ForeColor = dark ? Color.FromArgb(92, 219, 211) : Color.FromArgb(8, 151, 156);
         }
         else
         {
@@ -864,15 +937,17 @@ public sealed class MainForm : Form
         {
             _cmbIp.Text = string.IsNullOrWhiteSpace(s.LastIp) ? "192.168.0.1" : s.LastIp;
             _txtDbExpr.Text = string.IsNullOrWhiteSpace(s.LastDbExpression) ? "100" : s.LastDbExpression;
-            int modeIdx = (int)s.LastMode;
-            _cmbProtocol.SelectedIndex = modeIdx is >= 0 and <= 2 ? modeIdx : 0;
+            _cmbProtocol.SelectedIndex = ProtocolModeCatalog.IndexOf(s.LastMode);
             _txtRack.Text = s.LastRack?.ToString() ?? string.Empty;
             _txtSlot.Text = s.LastSlot?.ToString() ?? string.Empty;
             _txtUser.Text = s.LastUsername ?? string.Empty;
             _txtByteLen.Text = Math.Max(0, s.LastRawByteLength).ToString();
+            _txtOpcUaPort.Text = (s.LastOpcUaPort > 0 ? s.LastOpcUaPort : 4840).ToString();
+            _cmbOpcUaPolicy.SelectedIndex = OpcUaPolicyToIndex(s.LastOpcUaSecurityPolicy);
             _chkDryRun.Checked = s.DryRunEnabled;
             _advancedRow.Visible = s.AdvancedExpanded;
             _btnAdvanced.Text = _advancedRow.Visible ? "高级设置 ▴" : "高级设置 ▾";
+            OnProtocolSelectionChanged();
         }
         finally
         {
@@ -892,6 +967,8 @@ public sealed class MainForm : Form
             LastSlot = cfg.Slot,
             LastUsername = cfg.Username,
             LastRawByteLength = cfg.RawByteLength,
+            LastOpcUaPort = cfg.OpcUaPort,
+            LastOpcUaSecurityPolicy = cfg.OpcUaSecurityPolicy,
             DryRunEnabled = _chkDryRun.Checked,
             IsDarkTheme = AntdUI.Config.IsDark,
             AdvancedExpanded = _advancedRow.Visible
@@ -913,26 +990,54 @@ public sealed class MainForm : Form
         {
             var rec = _recentHistory[e.Value];
             _txtDbExpr.Text = rec.DbExpression;
-            _cmbProtocol.SelectedIndex = (int)rec.Mode;
+            _cmbProtocol.SelectedIndex = ProtocolModeCatalog.IndexOf(rec.Mode);
             _txtRack.Text = rec.Rack?.ToString() ?? string.Empty;
             _txtSlot.Text = rec.Slot?.ToString() ?? string.Empty;
             _txtUser.Text = rec.Username ?? string.Empty;
             _txtByteLen.Text = Math.Max(0, rec.RawByteLength).ToString();
+            _txtOpcUaPort.Text = (rec.OpcUaPort > 0 ? rec.OpcUaPort : 4840).ToString();
+            _cmbOpcUaPolicy.SelectedIndex = OpcUaPolicyToIndex(rec.OpcUaSecurityPolicy);
+            OnProtocolSelectionChanged();
         }
     }
+
+    private void OnProtocolSelectionChanged()
+    {
+        var opt = ProtocolModeCatalog.GetByIndex(_cmbProtocol.SelectedIndex);
+        _lblProtocolHint.Text = opt.ShortHint;
+        _txtDbExpr.PlaceholderText = opt.Mode == ProtocolMode.OpcUa
+            ? "DB符号名 (如 RecipeDB) / 100 / 点「浏览DB」"
+            : opt.SupportsSymbolicDbNames
+                ? "100 / 100-103 / DB符号名"
+                : "100 / 100,101 / 100-103";
+
+        if (!_isBusy && _allSymbolicItems.Count == 0 && _rawDbStore.Count == 0)
+        {
+            _lblStats.Text = $"当前挡位：{opt.ShortHint}";
+        }
+    }
+
+    private static int OpcUaPolicyToIndex(string? policy) => (policy ?? "Auto").Trim().ToLowerInvariant() switch
+    {
+        "none" => 1,
+        "signandencrypt" or "secure" => 2,
+        _ => 0
+    };
+
+    private static string IndexToOpcUaPolicy(int idx) => idx switch
+    {
+        1 => "None",
+        2 => "SignAndEncrypt",
+        _ => "Auto"
+    };
 
     private ConnectionConfig BuildConnectionConfig()
     {
         short? rack = short.TryParse(_txtRack.Text?.Trim(), out short r) ? r : null;
         short? slot = short.TryParse(_txtSlot.Text?.Trim(), out short s) ? s : null;
         int byteLen = int.TryParse(_txtByteLen.Text?.Trim(), out int bl) && bl >= 0 ? bl : 0;
-
-        var mode = _cmbProtocol.SelectedIndex switch
-        {
-            1 => ProtocolMode.Symbolic,
-            2 => ProtocolMode.RawByte,
-            _ => ProtocolMode.Auto
-        };
+        int opcUaPort = int.TryParse(_txtOpcUaPort.Text?.Trim(), out int port) && port is > 0 and <= 65535 ? port : 4840;
+        var mode = ProtocolModeCatalog.GetByIndex(_cmbProtocol.SelectedIndex).Mode;
 
         return new ConnectionConfig
         {
@@ -944,9 +1049,78 @@ public sealed class MainForm : Form
             Username = _txtUser.Text?.Trim() ?? string.Empty,
             Password = _txtPass.Text ?? string.Empty,
             RawByteLength = byteLen,
+            OpcUaPort = opcUaPort,
+            OpcUaSecurityPolicy = IndexToOpcUaPolicy(_cmbOpcUaPolicy.SelectedIndex),
             ProbeTimeoutMs = 2000,
             OperationTimeoutMs = 5000
         };
+    }
+
+    // =========================================================================
+    // Workflow 0: Browse PLC DB Catalog (S7CommPlus TLS/Legacy & OPC UA)
+    // =========================================================================
+    private async Task RunBrowseDbsWorkflowAsync()
+    {
+        var cfg = BuildConnectionConfig();
+        if (string.IsNullOrWhiteSpace(cfg.Ip))
+        {
+            AntdUI.Message.warn(this, "请先输入 PLC IP 地址（或 opc.tcp:// 地址）");
+            return;
+        }
+
+        PersistCurrentSettings(includeRecentHistory: true);
+        BeginBusy($"正在连接 {cfg.Ip} 浏览 PLC 数据块列表...");
+        try
+        {
+            var ct = _activeCts!.Token;
+            using var session = await _probeService.ConnectAsync(cfg, AppendLog, ct);
+            if (!session.Probe.Success)
+            {
+                UpdateProtocolBadge(session.Probe);
+                AntdUI.Message.error(this, session.Probe.ErrorMessage);
+                return;
+            }
+
+            UpdateProtocolBadge(session.Probe);
+            if (!session.IsSymbolic)
+            {
+                AntdUI.Message.info(this, "传统原始字节模式（PUT/GET / 300 / 400 / 200 SMART）不支持在线浏览符号列表，请直接输入 DB 号（如 100 或 100-103）。");
+                return;
+            }
+
+            SetProgress(0.5f, "正在读取 PLC 可访问数据块目录...");
+            var catalog = await session.SymbolicClient!.ListDatablocksAsync(ct);
+            SetProgress(1f, $"已发现 {catalog.Count} 个可访问数据块");
+            AppendLog($"[{session.Probe.ProtocolKey}] 浏览到 {catalog.Count} 个数据块。");
+
+            if (catalog.Count == 0)
+            {
+                AntdUI.Message.warn(this, "未发现可访问的数据块（若为 OPC UA 模式，请检查 TIA Portal 中 DB 属性是否已勾选「可从 OPC UA 访问」）。");
+                return;
+            }
+
+            var picked = SafetyDialogs.ShowDbCatalogPicker(this, session.Probe.DisplayBadge, catalog);
+            if (picked != null && picked.Count > 0)
+            {
+                _txtDbExpr.Text = string.Join(",", picked.Select(d => d.ExpressionToken));
+                AppendLog($"已选定数据块：{_txtDbExpr.Text}");
+                AntdUI.Message.success(this, $"已填入 {picked.Count} 个数据块，点击「① 一键读取」即可备份。");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLog("用户已取消浏览 DB 操作。");
+            AntdUI.Message.info(this, "操作已取消");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[错误] 浏览 DB 列表失败：{ex.Message}");
+            AntdUI.Message.error(this, $"浏览失败：{ex.Message}");
+        }
+        finally
+        {
+            EndBusy();
+        }
     }
 
     // =========================================================================
@@ -957,10 +1131,11 @@ public sealed class MainForm : Form
         var cfg = BuildConnectionConfig();
         if (string.IsNullOrWhiteSpace(cfg.Ip))
         {
-            AntdUI.Message.warn(this, "请先输入 PLC IP 地址");
+            AntdUI.Message.warn(this, "请先输入 PLC IP 地址（或 opc.tcp:// 地址）");
             return;
         }
-        if (!DbExpressionParser.TryParse(cfg.DbExpression, out var dbNumbers, out string parseErr))
+        bool allowSym = ProtocolModeCatalog.GetOption(cfg.Mode).SupportsSymbolicDbNames;
+        if (!DbExpressionParser.TryParseTargets(cfg.DbExpression, allowSym, out var dbTargets, out string parseErr))
         {
             AntdUI.Message.error(this, parseErr);
             return;
@@ -995,27 +1170,34 @@ public sealed class MainForm : Form
             {
                 SwitchViewMode(rawMode: false);
                 _symbolicBackups.Clear();
-                _lastOnlineSymbolicByDb.Clear();
+                _lastOnlineSymbolicByTarget.Clear();
                 _allSymbolicItems.Clear();
 
-                for (int i = 0; i < dbNumbers.Count; i++)
+                for (int i = 0; i < dbTargets.Count; i++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    int db = dbNumbers[i];
-                    SetProgress(i / (float)dbNumbers.Count, $"正在读取 DB{db} ({i + 1}/{dbNumbers.Count})...");
+                    var target = dbTargets[i];
+                    SetProgress(i / (float)dbTargets.Count, $"正在读取 {target.DisplayText} ({i + 1}/{dbTargets.Count})...");
 
-                    var (snap, items, _) = await _symbolicService.ReadAndBackupDbAsync(session.SymbolicClient!, db, AppendLog, ct);
-                    _symbolicBackups[db] = snap;
+                    var (snap, items, _) = await _symbolicService.ReadAndBackupTargetAsync(session.SymbolicClient!, target, AppendLog, ct);
+                    _symbolicBackups[snap.TargetKey] = snap;
                     _allSymbolicItems.AddRange(items);
                 }
 
                 SetProgress(1f, $"读取完成，共 {_allSymbolicItems.Count} 个变量已备份留底");
                 _currentPage = 1;
                 RefreshActiveGrid();
-                AntdUI.Message.success(this, $"读取并自动备份完成：共 {dbNumbers.Count} 个 DB，{_allSymbolicItems.Count} 个变量");
+                AntdUI.Message.success(this, $"读取并自动备份完成：共 {dbTargets.Count} 个 DB，{_allSymbolicItems.Count} 个变量");
             }
             else
             {
+                if (dbTargets.Any(t => !t.IsNumeric))
+                {
+                    AntdUI.Message.error(this, "当前已通过传统原始字节协议连接，只支持数字 DB 号（例如 100 或 100-103），不支持符号 DB 名。");
+                    return;
+                }
+
+                var dbNumbers = dbTargets.Select(t => t.DbNumber!.Value).ToList();
                 SwitchViewMode(rawMode: true);
                 _rawDbStore.Clear();
 
@@ -1091,27 +1273,31 @@ public sealed class MainForm : Form
             {
                 _cmbIp.Text = first.PlcIp;
             }
-            _txtDbExpr.Text = string.Join(",", loadedList.Select(x => x.Snapshot.DbNumber).Distinct().OrderBy(n => n));
+            _txtDbExpr.Text = string.Join(",", loadedList
+                .Select(x => x.Snapshot.DbNumber > 0 ? x.Snapshot.DbNumber.ToString() : x.Snapshot.TargetKey)
+                .Distinct(StringComparer.OrdinalIgnoreCase));
 
             if (hasSym)
             {
                 SwitchViewMode(rawMode: false);
                 _symbolicBackups.Clear();
-                _lastOnlineSymbolicByDb.Clear();
+                _lastOnlineSymbolicByTarget.Clear();
                 _allSymbolicItems.Clear();
 
                 foreach (var loaded in loadedList)
                 {
                     var snap = loaded.Snapshot;
-                    _symbolicBackups[snap.DbNumber] = snap;
+                    _symbolicBackups[snap.TargetKey] = snap;
                     foreach (var item in snap.Items)
                     {
                         _allSymbolicItems.Add(new SymbolicVariableItem
                         {
                             Selected = false,
                             DbNumber = snap.DbNumber,
+                            DbSymbolName = snap.DbSymbolName ?? string.Empty,
                             Path = item.Path,
                             TypeName = item.TypeName,
+                            OffsetDisplay = item.OffsetDisplay ?? string.Empty,
                             DatatypeId = item.DatatypeId,
                             SoftdatatypeId = item.SoftdatatypeId,
                             BackupValueText = item.ValueText,
@@ -1207,8 +1393,15 @@ public sealed class MainForm : Form
                 }
 
                 var firstSnap = _symbolicBackups.Values.First();
+                if (!SymbolicSyncService.AreBackupAndClientCompatible(firstSnap.Protocol, session.SymbolicClient!.ProtocolKey))
+                {
+                    AntdUI.Message.error(this,
+                        $"备份协议 ({firstSnap.Protocol}) 与当前连接协议 ({session.SymbolicClient.ProtocolKey}) 载荷格式不兼容，请在协议下拉框切换回对应模式后再写回！");
+                    return;
+                }
+
                 var mismatch = _storage.CheckDeviceFingerprint(
-                    firstSnap, cfg.Ip, session.SymbolicClient!.CpuInfo, session.SymbolicClient.CpuSerial);
+                    firstSnap, cfg.Ip, session.SymbolicClient.CpuInfo, session.SymbolicClient.CpuSerial);
                 if (mismatch.HasMismatch)
                 {
                     AppendLog($"[防线2·防串机拦截] {mismatch.Reason}");
@@ -1222,18 +1415,23 @@ public sealed class MainForm : Form
 
                 if (!_symbolicDiffPrepared)
                 {
-                    _lastOnlineSymbolicByDb.Clear();
+                    _lastOnlineSymbolicByTarget.Clear();
                     var diffAll = new List<SymbolicVariableItem>();
-                    var orderedDbs = _symbolicBackups.Keys.OrderBy(k => k).ToList();
+                    var orderedKeys = _symbolicBackups.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList();
 
-                    for (int i = 0; i < orderedDbs.Count; i++)
+                    for (int i = 0; i < orderedKeys.Count; i++)
                     {
                         ct.ThrowIfCancellationRequested();
-                        int db = orderedDbs[i];
-                        SetProgress(i / (float)orderedDbs.Count, $"正在拉取 DB{db} 在线结构与数值...");
-                        var online = await session.SymbolicClient.ReadDbAsync(db, ct);
-                        _lastOnlineSymbolicByDb[db] = online;
-                        diffAll.AddRange(_symbolicService.ComputeDiff(_symbolicBackups[db], online));
+                        string key = orderedKeys[i];
+                        var snap = _symbolicBackups[key];
+                        DbTarget target = snap.DbNumber > 0
+                            ? DbTarget.FromNumber(snap.DbNumber)
+                            : DbTarget.FromSymbol(snap.DbSymbolName ?? key);
+
+                        SetProgress(i / (float)orderedKeys.Count, $"正在拉取 {key} 在线结构与数值...");
+                        var online = await session.SymbolicClient.ReadTargetAsync(target, ct);
+                        _lastOnlineSymbolicByTarget[key] = online;
+                        diffAll.AddRange(_symbolicService.ComputeDiff(snap, online));
                     }
 
                     _allSymbolicItems = diffAll;
@@ -1269,17 +1467,21 @@ public sealed class MainForm : Form
                 }
                 else
                 {
-                    _lastOnlineSymbolicByDb.Clear();
-                    foreach (int db in _symbolicBackups.Keys.OrderBy(k => k))
+                    _lastOnlineSymbolicByTarget.Clear();
+                    foreach (var kv in _symbolicBackups.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
                     {
                         ct.ThrowIfCancellationRequested();
-                        _lastOnlineSymbolicByDb[db] = await session.SymbolicClient.ReadDbAsync(db, ct);
+                        var snap = kv.Value;
+                        DbTarget target = snap.DbNumber > 0
+                            ? DbTarget.FromNumber(snap.DbNumber)
+                            : DbTarget.FromSymbol(snap.DbSymbolName ?? kv.Key);
+                        _lastOnlineSymbolicByTarget[kv.Key] = await session.SymbolicClient.ReadTargetAsync(target, ct);
                     }
                 }
 
-                var summary = await _symbolicService.ExecuteRestoreAsync(
+                var summary = await _symbolicService.ExecuteRestoreByTargetAsync(
                     session.SymbolicClient,
-                    _lastOnlineSymbolicByDb,
+                    _lastOnlineSymbolicByTarget,
                     _allSymbolicItems,
                     dryRun,
                     maxBatchSize: 150,
@@ -1312,7 +1514,7 @@ public sealed class MainForm : Form
 
                 var firstMeta = _rawDbStore.Values.First().Meta;
                 var mismatch = _storage.CheckDeviceFingerprint(
-                    firstMeta, cfg.Ip, session.RawClient!.CpuInfo, string.Empty);
+                    firstMeta, cfg.Ip, session.RawClient!.CpuInfo, session.RawClient.CpuSerial);
                 if (mismatch.HasMismatch)
                 {
                     AppendLog($"[防线2·防串机拦截] {mismatch.Reason}");
@@ -1442,7 +1644,8 @@ public sealed class MainForm : Form
                 query = query.Where(x =>
                     x.Path.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
                     x.TypeName.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-                    $"DB{x.DbNumber}".Contains(keyword, StringComparison.OrdinalIgnoreCase));
+                    x.OffsetDisplay.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+                    x.TargetKey.Contains(keyword, StringComparison.OrdinalIgnoreCase));
             }
 
             query = filterIdx switch
@@ -1642,6 +1845,7 @@ public sealed class MainForm : Form
     {
         _btnRead.Enabled = !_isBusy;
         _btnRead.Loading = _isBusy;
+        _btnBrowseDbs.Enabled = !_isBusy;
         _btnLoadBackup.Enabled = !_isBusy;
         _btnCancel.Enabled = _isBusy;
         bool hasData = _isRawViewMode ? _rawDbStore.Count > 0 : _symbolicBackups.Count > 0;
