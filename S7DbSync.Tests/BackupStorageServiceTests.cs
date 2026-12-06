@@ -164,4 +164,36 @@ public class BackupStorageServiceTests : IDisposable
         Assert.Equal("192.168.0.5", list[0].Ip);
         Assert.Equal("200", list[0].DbExpression);
     }
+
+    [Fact]
+    public void UserSettings_SaveAndLoad_PreservesAllParameters()
+    {
+        var saved = new UserSettings
+        {
+            LastIp = "10.20.30.40",
+            LastDbExpression = "100-105",
+            LastMode = ProtocolMode.Symbolic,
+            LastRack = 0,
+            LastSlot = 2,
+            LastUsername = "plc_admin",
+            LastRawByteLength = 512,
+            DryRunEnabled = true,
+            IsDarkTheme = false,
+            AdvancedExpanded = true
+        };
+
+        _storage.SaveUserSettings(saved);
+        var loaded = _storage.LoadUserSettings();
+
+        Assert.Equal("10.20.30.40", loaded.LastIp);
+        Assert.Equal("100-105", loaded.LastDbExpression);
+        Assert.Equal(ProtocolMode.Symbolic, loaded.LastMode);
+        Assert.Equal((short)0, loaded.LastRack);
+        Assert.Equal((short)2, loaded.LastSlot);
+        Assert.Equal("plc_admin", loaded.LastUsername);
+        Assert.Equal(512, loaded.LastRawByteLength);
+        Assert.True(loaded.DryRunEnabled);
+        Assert.False(loaded.IsDarkTheme);
+        Assert.True(loaded.AdvancedExpanded);
+    }
 }

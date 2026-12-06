@@ -27,6 +27,7 @@ public sealed class MainForm : Form
     private bool _isBusy;
     private bool _isRawViewMode;
     private bool _symbolicDiffPrepared;
+    private bool _suppressHistoryFill;
     private List<RecentHistoryItem> _recentHistory = new();
 
     // Symbolic state
@@ -109,8 +110,12 @@ public sealed class MainForm : Form
         _symbolicService = new SymbolicSyncService(_storage);
         _rawService = new RawByteSyncService(_storage, _lengthProbe);
 
+        var savedSettings = _storage.LoadUserSettings();
+        AntdUI.Config.IsDark = savedSettings.IsDarkTheme;
+
         InitializeLayout();
         LoadRecentHistoryIntoUi();
+        ApplySavedSettingsToUi(savedSettings);
         ApplyTheme();
         UpdateActionStates();
 
@@ -752,6 +757,7 @@ public sealed class MainForm : Form
     {
         AntdUI.Config.IsDark = !AntdUI.Config.IsDark;
         ApplyTheme();
+        PersistCurrentSettings(includeRecentHistory: false);
     }
 
     private void ApplyTheme()
@@ -830,26 +836,79 @@ public sealed class MainForm : Form
 
     private void LoadRecentHistoryIntoUi()
     {
-        _recentHistory = _storage.LoadRecentHistory();
-        _cmbIp.Items.Clear();
-        foreach (var item in _recentHistory)
+        _suppressHistoryFill = true;
+        try
         {
-            _cmbIp.Items.Add(item.Ip);
-        }
-        if (_recentHistory.Count > 0)
-        {
-            var latest = _recentHistory[0];
-            _cmbIp.Text = latest.Ip;
-            if (!string.IsNullOrWhiteSpace(latest.DbExpression))
+            string currentIp = _cmbIp.Text ?? string.Empty;
+            _recentHistory = _storage.LoadRecentHistory();
+            _cmbIp.Items.Clear();
+            foreach (var item in _recentHistory)
             {
-                _txtDbExpr.Text = latest.DbExpression;
+                _cmbIp.Items.Add(item.Ip);
             }
-            _cmbProtocol.SelectedIndex = (int)latest.Mode;
+            if (!string.IsNullOrWhiteSpace(currentIp))
+            {
+                _cmbIp.Text = currentIp;
+            }
+        }
+        finally
+        {
+            _suppressHistoryFill = false;
+        }
+    }
+
+    private void ApplySavedSettingsToUi(UserSettings s)
+    {
+        _suppressHistoryFill = true;
+        try
+        {
+            _cmbIp.Text = string.IsNullOrWhiteSpace(s.LastIp) ? "192.168.0.1" : s.LastIp;
+            _txtDbExpr.Text = string.IsNullOrWhiteSpace(s.LastDbExpression) ? "100" : s.LastDbExpression;
+            int modeIdx = (int)s.LastMode;
+            _cmbProtocol.SelectedIndex = modeIdx is >= 0 and <= 2 ? modeIdx : 0;
+            _txtRack.Text = s.LastRack?.ToString() ?? string.Empty;
+            _txtSlot.Text = s.LastSlot?.ToString() ?? string.Empty;
+            _txtUser.Text = s.LastUsername ?? string.Empty;
+            _txtByteLen.Text = Math.Max(0, s.LastRawByteLength).ToString();
+            _chkDryRun.Checked = s.DryRunEnabled;
+            _advancedRow.Visible = s.AdvancedExpanded;
+            _btnAdvanced.Text = _advancedRow.Visible ? "高级设置 ▴" : "高级设置 ▾";
+        }
+        finally
+        {
+            _suppressHistoryFill = false;
+        }
+    }
+
+    private void PersistCurrentSettings(bool includeRecentHistory)
+    {
+        var cfg = BuildConnectionConfig();
+        var settings = new UserSettings
+        {
+            LastIp = cfg.Ip,
+            LastDbExpression = cfg.DbExpression,
+            LastMode = cfg.Mode,
+            LastRack = cfg.Rack,
+            LastSlot = cfg.Slot,
+            LastUsername = cfg.Username,
+            LastRawByteLength = cfg.RawByteLength,
+            DryRunEnabled = _chkDryRun.Checked,
+            IsDarkTheme = AntdUI.Config.IsDark,
+            AdvancedExpanded = _advancedRow.Visible
+        };
+        _storage.SaveUserSettings(settings);
+
+        if (includeRecentHistory && !string.IsNullOrWhiteSpace(cfg.Ip))
+        {
+            _storage.SaveRecentHistory(cfg);
+            LoadRecentHistoryIntoUi();
+            _cmbIp.Text = cfg.Ip;
         }
     }
 
     private void OnRecentIpSelected(object? sender, IntEventArgs e)
     {
+        if (_suppressHistoryFill) return;
         if (e.Value >= 0 && e.Value < _recentHistory.Count)
         {
             var rec = _recentHistory[e.Value];
@@ -857,6 +916,8 @@ public sealed class MainForm : Form
             _cmbProtocol.SelectedIndex = (int)rec.Mode;
             _txtRack.Text = rec.Rack?.ToString() ?? string.Empty;
             _txtSlot.Text = rec.Slot?.ToString() ?? string.Empty;
+            _txtUser.Text = rec.Username ?? string.Empty;
+            _txtByteLen.Text = Math.Max(0, rec.RawByteLength).ToString();
         }
     }
 
@@ -905,6 +966,7 @@ public sealed class MainForm : Form
             return;
         }
 
+        PersistCurrentSettings(includeRecentHistory: true);
         BeginBusy($"正在探测并连接 {cfg.Ip}...");
         try
         {
@@ -1114,6 +1176,7 @@ public sealed class MainForm : Form
         }
 
         bool dryRun = _chkDryRun.Checked;
+        PersistCurrentSettings(includeRecentHistory: true);
         BeginBusy(dryRun ? "演练模式：正在连接目标 PLC 并进行在线对比..." : "正在连接目标 PLC 并拉取在线值进行对比...");
 
         try
@@ -1645,6 +1708,7 @@ public sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        PersistCurrentSettings(includeRecentHistory: true);
         _activeCts?.Cancel();
         _activeCts?.Dispose();
         base.OnFormClosing(e);

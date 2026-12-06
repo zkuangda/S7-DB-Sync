@@ -10,6 +10,7 @@ release/
 # Runtime generated backups & history
 Backups/
 recent.json
+settings.json
 *.log
 
 # Temp files

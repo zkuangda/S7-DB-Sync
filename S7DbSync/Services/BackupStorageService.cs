@@ -35,6 +35,7 @@ public sealed class BackupStorageService
     public string AppBaseDirectory { get; }
     public string BackupsDirectory { get; }
     public string RecentFilePath { get; }
+    public string SettingsFilePath { get; }
 
     public BackupStorageService(string? appBaseDirectory = null)
     {
@@ -43,6 +44,7 @@ public sealed class BackupStorageService
             : appBaseDirectory;
         BackupsDirectory = Path.Combine(AppBaseDirectory, "Backups");
         RecentFilePath = Path.Combine(AppBaseDirectory, "recent.json");
+        SettingsFilePath = Path.Combine(AppBaseDirectory, "settings.json");
         Directory.CreateDirectory(BackupsDirectory);
     }
 
@@ -294,6 +296,8 @@ public sealed class BackupStorageService
             Mode = config.Mode,
             Rack = config.Rack,
             Slot = config.Slot,
+            Username = config.Username?.Trim() ?? string.Empty,
+            RawByteLength = Math.Max(0, config.RawByteLength),
             LastUsedAt = DateTimeOffset.Now
         });
 
@@ -310,6 +314,57 @@ public sealed class BackupStorageService
         catch
         {
             // Do not crash app if recent.json cannot be written
+        }
+    }
+
+    public UserSettings LoadUserSettings()
+    {
+        try
+        {
+            if (File.Exists(SettingsFilePath))
+            {
+                string json = File.ReadAllText(SettingsFilePath, Encoding.UTF8);
+                var settings = JsonSerializer.Deserialize<UserSettings>(json, ReadJsonOptions);
+                if (settings != null)
+                {
+                    return settings;
+                }
+            }
+        }
+        catch
+        {
+            // Fallback to defaults or recent history if corrupted
+        }
+
+        var recent = LoadRecentHistory();
+        if (recent.Count > 0)
+        {
+            var latest = recent[0];
+            return new UserSettings
+            {
+                LastIp = latest.Ip,
+                LastDbExpression = string.IsNullOrWhiteSpace(latest.DbExpression) ? "100" : latest.DbExpression,
+                LastMode = latest.Mode,
+                LastRack = latest.Rack,
+                LastSlot = latest.Slot,
+                LastUsername = latest.Username,
+                LastRawByteLength = latest.RawByteLength
+            };
+        }
+
+        return new UserSettings();
+    }
+
+    public void SaveUserSettings(UserSettings settings)
+    {
+        try
+        {
+            string json = JsonSerializer.Serialize(settings, WriteJsonOptions);
+            File.WriteAllText(SettingsFilePath, json, new UTF8Encoding(false));
+        }
+        catch
+        {
+            // Do not crash app if settings.json cannot be written
         }
     }
 

@@ -76,5 +76,21 @@ public sealed class RecentHistoryItem
     public ProtocolMode Mode { get; set; } = ProtocolMode.Auto;
     public short? Rack { get; set; }
     public short? Slot { get; set; }
+    public string Username { get; set; } = string.Empty;
+    public int RawByteLength { get; set; } = 0;
     public DateTimeOffset LastUsedAt { get; set; } = DateTimeOffset.Now;
+}
+
+public sealed class UserSettings
+{
+    public string LastIp { get; set; } = "192.168.0.1";
+    public string LastDbExpression { get; set; } = "100";
+    public ProtocolMode LastMode { get; set; } = ProtocolMode.Auto;
+    public short? LastRack { get; set; }
+    public short? LastSlot { get; set; }
+    public string LastUsername { get; set; } = string.Empty;
+    public int LastRawByteLength { get; set; } = 0;
+    public bool DryRunEnabled { get; set; } = false;
+    public bool IsDarkTheme { get; set; } = true;
+    public bool AdvancedExpanded { get; set; } = false;
 }
