@@ -221,4 +221,5 @@ public sealed class UserSettings
     public bool DryRunEnabled { get; set; } = false;
     public bool IsDarkTheme { get; set; } = true;
     public bool AdvancedExpanded { get; set; } = false;
+    public string LastBackupDirectory { get; set; } = string.Empty;
 }

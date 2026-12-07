@@ -307,4 +307,43 @@ public class SymbolicSyncServiceTests : IDisposable
             Assert.Equal(item.BackupRawBase64, mock.PlcState[p].RawBase64);
         }
     }
+
+    [Fact]
+    public async Task ReadTargetAsync_DoesNotWriteBackupFileToDisk_AndSupportsDirectWrite()
+    {
+        var mock = new MockSymbolicClient();
+        mock.PlcState["DB100.Param1"] = new SymbolicOnlineTag
+        {
+            DbNumber = 100,
+            Path = "DB100.Param1",
+            AccessSequence = "8A0E0064.1",
+            TypeName = "Int",
+            DatatypeId = Datatype.Int,
+            SoftdatatypeId = (int)Softdatatype.S7COMMP_SOFTDATATYPE_INT,
+            ValueText = "42",
+            RawBase64 = RawInt(42)
+        };
+
+        var (snap, items) = await _service.ReadTargetAsync(mock, DbTarget.FromNumber(100));
+
+        Assert.False(Directory.Exists(_storage.BackupsDirectory));
+        Assert.NotEmpty(snap.Crc32);
+        Assert.Single(items);
+        Assert.Equal("已读取(未存档)", items[0].StatusDetail);
+
+        // Simulate PLC value changing after download, then direct diff/write from in-memory snapshot without archiving
+        mock.PlcState["DB100.Param1"].ValueText = "0";
+        mock.PlcState["DB100.Param1"].RawBase64 = RawInt(0);
+
+        var online = await mock.ReadDbAsync(100);
+        var diff = _service.ComputeDiff(snap, online);
+        var summary = await _service.ExecuteRestoreAsync(
+            mock,
+            new Dictionary<int, SymbolicDbReadResult> { [100] = online },
+            diff,
+            dryRun: false);
+
+        Assert.Equal(1, summary.WrittenVerifiedCount);
+        Assert.Equal("42", mock.PlcState["DB100.Param1"].ValueText);
+    }
 }

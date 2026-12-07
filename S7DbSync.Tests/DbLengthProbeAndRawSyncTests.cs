@@ -150,4 +150,15 @@ public class DbLengthProbeAndRawSyncTests : IDisposable
         Assert.Equal("1123745792", dec.DInt32Text);
         Assert.Equal("125.5", dec.RealText);
     }
+
+    [Fact]
+    public async Task ReadDbAsync_DoesNotWriteBackupFileToDisk()
+    {
+        var mock = new MockRawClient(64);
+        var (meta, data) = await _rawService.ReadDbAsync(mock, dbNumber: 10, explicitByteLength: 64);
+
+        Assert.False(Directory.Exists(_storage.BackupsDirectory));
+        Assert.Equal(64, data.Length);
+        Assert.NotEmpty(meta.Crc32);
+    }
 }

@@ -32,7 +32,7 @@ public sealed class RawByteSyncService
         return Math.Clamp(Math.Min(200, effectivePdu - 32), 16, 200);
     }
 
-    public async Task<(BackupSnapshot Meta, byte[] Data, string SavedPath)> ReadAndBackupDbAsync(
+    public async Task<(BackupSnapshot Meta, byte[] Data)> ReadDbAsync(
         IS7RawClient client,
         int dbNumber,
         int explicitByteLength,
@@ -74,11 +74,25 @@ public sealed class RawByteSyncService
             CpuSerial = client.CpuSerial,
             DbNumber = dbNumber,
             IsOptimized = false,
-            ByteLength = data.Length
+            ByteLength = data.Length,
+            Crc32 = _storage.ComputeRawCrc32(data)
         };
 
+        log?.Invoke($"DB{dbNumber} 原始字节读取完成（共 {data.Length} 字节，分包大小 {ComputePduChunkSize(client.MaxPduSize)}B，未存档）");
+        return (meta, data);
+    }
+
+    public async Task<(BackupSnapshot Meta, byte[] Data, string SavedPath)> ReadAndBackupDbAsync(
+        IS7RawClient client,
+        int dbNumber,
+        int explicitByteLength,
+        IProgress<(int done, int total, string message)>? progress = null,
+        Action<string>? log = null,
+        CancellationToken ct = default)
+    {
+        var (meta, data) = await ReadDbAsync(client, dbNumber, explicitByteLength, progress, log, ct);
         string savedPath = await _storage.SaveRawBackupAsync(meta, data, isPreWrite: false, ct);
-        log?.Invoke($"DB{dbNumber} 原始字节读取完成（共 {data.Length} 字节，分包大小 {ComputePduChunkSize(client.MaxPduSize)}B），已备份至 {savedPath} (CRC32={meta.Crc32})");
+        log?.Invoke($"DB{dbNumber} 已备份至 {savedPath} (CRC32={meta.Crc32})");
         return (meta, data, savedPath);
     }
 

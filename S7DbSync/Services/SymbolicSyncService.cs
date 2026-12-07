@@ -26,16 +26,7 @@ public sealed class SymbolicSyncService
         _storage = storage;
     }
 
-    public async Task<(BackupSnapshot Snapshot, List<SymbolicVariableItem> GridItems, string BackupFilePath)> ReadAndBackupDbAsync(
-        IS7SymbolicClient client,
-        int dbNumber,
-        Action<string>? log = null,
-        CancellationToken ct = default)
-    {
-        return await ReadAndBackupTargetAsync(client, DbTarget.FromNumber(dbNumber), log, ct);
-    }
-
-    public async Task<(BackupSnapshot Snapshot, List<SymbolicVariableItem> GridItems, string BackupFilePath)> ReadAndBackupTargetAsync(
+    public async Task<(BackupSnapshot Snapshot, List<SymbolicVariableItem> GridItems)> ReadTargetAsync(
         IS7SymbolicClient client,
         DbTarget target,
         Action<string>? log = null,
@@ -45,9 +36,9 @@ public sealed class SymbolicSyncService
         var readResult = await client.ReadTargetAsync(target, ct);
 
         var snapshot = BuildSnapshotFromOnline(client, readResult, backupTag: "ManualRead");
-        string savedPath = await _storage.SaveSymbolicBackupAsync(snapshot, isPreWrite: false, ct);
+        snapshot.Crc32 = _storage.ComputeSymbolicCrc32(snapshot);
         string optLabel = readResult.IsOptimized ? "优化/符号块" : "非优化DB块(含偏移)";
-        log?.Invoke($"{readResult.TargetKey}（{readResult.DbSymbolName}，{optLabel}）读取完成：{readResult.Tags.Count} 个变量，已自动落盘备份至 {savedPath} (CRC32={snapshot.Crc32})");
+        log?.Invoke($"{readResult.TargetKey}（{readResult.DbSymbolName}，{optLabel}）读取完成：{readResult.Tags.Count} 个变量（未存档，点「手动存档」可保存到自定义路径）");
 
         var gridItems = new List<SymbolicVariableItem>(readResult.Tags.Count);
         foreach (var t in readResult.Tags)
@@ -70,10 +61,38 @@ public sealed class SymbolicSyncService
                 OnlineSoftdatatypeId = t.SoftdatatypeId,
                 OnlineTypeName = t.TypeName,
                 Status = t.IsSupported ? DiffStatus.Read : DiffStatus.Unsupported,
-                StatusDetail = t.IsSupported ? "已读取并计算 CRC32 留底" : t.SkipReason
+                StatusDetail = t.IsSupported ? "已读取(未存档)" : t.SkipReason
             });
         }
 
+        return (snapshot, gridItems);
+    }
+
+    public async Task<(BackupSnapshot Snapshot, List<SymbolicVariableItem> GridItems, string BackupFilePath)> ReadAndBackupDbAsync(
+        IS7SymbolicClient client,
+        int dbNumber,
+        Action<string>? log = null,
+        CancellationToken ct = default)
+    {
+        return await ReadAndBackupTargetAsync(client, DbTarget.FromNumber(dbNumber), log, ct);
+    }
+
+    public async Task<(BackupSnapshot Snapshot, List<SymbolicVariableItem> GridItems, string BackupFilePath)> ReadAndBackupTargetAsync(
+        IS7SymbolicClient client,
+        DbTarget target,
+        Action<string>? log = null,
+        CancellationToken ct = default)
+    {
+        var (snapshot, gridItems) = await ReadTargetAsync(client, target, log, ct);
+        string savedPath = await _storage.SaveSymbolicBackupAsync(snapshot, isPreWrite: false, ct);
+        foreach (var item in gridItems)
+        {
+            if (item.Status == DiffStatus.Read)
+            {
+                item.StatusDetail = "已存档";
+            }
+        }
+        log?.Invoke($"{snapshot.TargetKey} 已落盘备份至 {savedPath} (CRC32={snapshot.Crc32})");
         return (snapshot, gridItems, savedPath);
     }
 
@@ -116,7 +135,7 @@ public sealed class SymbolicSyncService
                     BackupRawBase64 = bItem.RawBase64,
                     OnlineValueText = "—",
                     Status = DiffStatus.Deleted,
-                    StatusDetail = "PLC 在线 DB 中未找到该符号路径（已删除或已改名），安全跳过"
+                    StatusDetail = "PLC无此变量，跳过"
                 });
                 continue;
             }
@@ -170,7 +189,7 @@ public sealed class SymbolicSyncService
                     OnlineSoftdatatypeId = oTag.SoftdatatypeId,
                     OnlineTypeName = oTag.TypeName,
                     Status = DiffStatus.TypeMismatch,
-                    StatusDetail = $"数据类型变更：备份={bItem.TypeName}(soft={bItem.SoftdatatypeId},dt={bItem.DatatypeId}) ≠ 在线={oTag.TypeName}(soft={oTag.SoftdatatypeId},dt={oTag.DatatypeId})，禁止强转写入"
+                    StatusDetail = $"类型变更:{bItem.TypeName}→{oTag.TypeName}"
                 });
                 continue;
             }
@@ -179,7 +198,7 @@ public sealed class SymbolicSyncService
             string offsetShiftNote = !string.IsNullOrWhiteSpace(bItem.OffsetDisplay) &&
                                      !string.IsNullOrWhiteSpace(oTag.OffsetDisplay) &&
                                      !string.Equals(bItem.OffsetDisplay, oTag.OffsetDisplay, StringComparison.Ordinal)
-                ? $"（非优化偏移已从 {bItem.OffsetDisplay} 移至 {oTag.OffsetDisplay}，按符号精准恢复）"
+                ? $"({bItem.OffsetDisplay}→{oTag.OffsetDisplay})"
                 : string.Empty;
             result.Add(new SymbolicVariableItem
             {
@@ -200,8 +219,8 @@ public sealed class SymbolicSyncService
                 OnlineTypeName = oTag.TypeName,
                 Status = valuesEqual ? DiffStatus.Unchanged : DiffStatus.Modified,
                 StatusDetail = valuesEqual
-                    ? $"备份值与当前在线值完全一致，自动差量跳过{offsetShiftNote}"
-                    : $"存在值差异且路径与类型精准匹配，待写回{offsetShiftNote}"
+                    ? $"值一致，跳过{offsetShiftNote}"
+                    : $"有差异，待写回{offsetShiftNote}"
             });
         }
 
@@ -226,7 +245,7 @@ public sealed class SymbolicSyncService
                 OnlineSoftdatatypeId = oTag.SoftdatatypeId,
                 OnlineTypeName = oTag.TypeName,
                 Status = oTag.IsSupported ? DiffStatus.Added : DiffStatus.Unsupported,
-                StatusDetail = oTag.IsSupported ? "PLC 新增变量（备份中不存在），保留在线当前值" : oTag.SkipReason
+                StatusDetail = oTag.IsSupported ? "PLC新增，保留现值" : oTag.SkipReason
             });
         }
 
@@ -292,7 +311,7 @@ public sealed class SymbolicSyncService
                 if (string.IsNullOrWhiteSpace(item.AccessSequence) || string.IsNullOrWhiteSpace(item.BackupRawBase64))
                 {
                     item.Status = DiffStatus.SkippedReadOnly;
-                    item.StatusDetail = "缺少有效符号访问序列或强类型载荷，跳过写入";
+                    item.StatusDetail = "缺少载荷，跳过";
                     summary.ReadOnlySkippedCount++;
                     continue;
                 }
@@ -301,7 +320,7 @@ public sealed class SymbolicSyncService
             else if (item.Status == DiffStatus.Modified && !item.Selected)
             {
                 item.Status = DiffStatus.SkippedUnchecked;
-                item.StatusDetail = "用户已取消勾选，跳过写入";
+                item.StatusDetail = "未勾选，跳过";
                 summary.SkippedCount++;
             }
             else
@@ -332,7 +351,7 @@ public sealed class SymbolicSyncService
                 foreach (var item in batch)
                 {
                     item.Status = DiffStatus.DryRunPassed;
-                    item.StatusDetail = "演练模式校验通过（未向 PLC 下发写入报文）";
+                    item.StatusDetail = "演练通过(未下发)";
                     summary.DryRunPassedCount++;
                 }
                 processed += count;
@@ -385,20 +404,20 @@ public sealed class SymbolicSyncService
                     if (matched)
                     {
                         item.Status = DiffStatus.WrittenVerified;
-                        item.StatusDetail = "通信写入成功且回读校验完全一致";
+                        item.StatusDetail = "写入并回读一致";
                         summary.WrittenVerifiedCount++;
                     }
                     else
                     {
                         item.Status = DiffStatus.WrittenRefreshed;
-                        item.StatusDetail = $"通信写入成功，但回读值为 {postTag.ValueText}（已被 PLC 扫描周期动态刷新）";
+                        item.StatusDetail = $"已写，现值:{postTag.ValueText}";
                         summary.WrittenRefreshedCount++;
                     }
                 }
                 else
                 {
                     item.Status = DiffStatus.WrittenRefreshed;
-                    item.StatusDetail = "写入返回成功，但回读阶段未定位到该变量";
+                    item.StatusDetail = "已写，回读未定位";
                     summary.WrittenRefreshedCount++;
                 }
             }
@@ -465,11 +484,12 @@ public sealed class SymbolicSyncService
                 ? result.ItemErrors[0]
                 : result.ReturnValue;
             single.Status = DiffStatus.SkippedReadOnly;
-            single.StatusDetail = !string.IsNullOrWhiteSpace(result.ErrorMessage)
-                ? $"只读/PLC拒绝写入：{result.ErrorMessage} (0x{errCode:X})"
-                : $"只读/受保护成员被 PLC 拒绝 (错误码 0x{errCode:X})";
+            single.StatusDetail = $"PLC拒绝(0x{errCode:X})";
             summary.ReadOnlySkippedCount++;
-            log($"[二分隔离] 已跳过只读/拒绝变量：{single.Path} → {single.StatusDetail}");
+            string fullReason = !string.IsNullOrWhiteSpace(result.ErrorMessage)
+                ? $"{result.ErrorMessage} (0x{errCode:X})"
+                : $"错误码 0x{errCode:X}";
+            log($"[二分隔离] 已跳过只读/拒绝变量：{single.Path} → {fullReason}");
             return;
         }
 
@@ -497,7 +517,7 @@ public sealed class SymbolicSyncService
             else
             {
                 chunk[i].Status = DiffStatus.SkippedReadOnly;
-                chunk[i].StatusDetail = $"只读/受保护成员被 PLC 拒绝 (错误码 0x{itemErr:X})";
+                chunk[i].StatusDetail = $"只读/拒绝(0x{itemErr:X})";
                 summary.ReadOnlySkippedCount++;
                 log($"[单项隔离] 已跳过只读/拒绝变量：{chunk[i].Path} (错误码 0x{itemErr:X})");
             }

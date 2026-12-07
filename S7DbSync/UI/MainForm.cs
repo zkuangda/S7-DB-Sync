@@ -28,6 +28,7 @@ public sealed class MainForm : Form
     private bool _isRawViewMode;
     private bool _symbolicDiffPrepared;
     private bool _suppressHistoryFill;
+    private string _lastBackupDirectory = string.Empty;
     private List<RecentHistoryItem> _recentHistory = new();
 
     // Symbolic state (keyed by TargetKey: e.g. "DB100" or OPC UA symbolic DB name "RecipeDB")
@@ -73,6 +74,7 @@ public sealed class MainForm : Form
     private AntdUI.Button _btnRead = null!;
     private AntdUI.Button _btnBrowseDbs = null!;
     private AntdUI.Button _btnCompareWrite = null!;
+    private AntdUI.Button _btnSaveBackup = null!;
     private AntdUI.Button _btnLoadBackup = null!;
     private AntdUI.Button _btnCancel = null!;
     private AntdUI.Checkbox _chkDryRun = null!;
@@ -82,6 +84,7 @@ public sealed class MainForm : Form
     private AntdUI.Select _cmbStatusFilter = null!;
     private AntdUI.Checkbox _chkAdvFilter = null!;
     private AntdUI.Select _cmbRawDbPicker = null!;
+    private AntdUI.Button _btnClearTable = null!;
     private AntdUI.Button _btnSelectDiffOnly = null!;
     private AntdUI.Button _btnInvertVisible = null!;
     private AntdUI.Button _btnUncheckMatched = null!;
@@ -319,16 +322,17 @@ public sealed class MainForm : Form
         var row2 = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 7,
+            ColumnCount = 8,
             RowCount = 1,
             Margin = new Padding(0, 2, 0, 0)
         };
         row2.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 122)); // Read
-        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));  // Browse DBs
-        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 192)); // Compare & Write
-        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120)); // Load backup
-        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));  // Cancel
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 108)); // Read
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84));  // Browse DBs
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 174)); // Compare & Write
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));  // Manual Save Backup
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 112)); // Load backup
+        row2.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 82));  // Cancel
         row2.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));  // Spacer
         row2.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));      // Dry-Run checkbox
 
@@ -341,6 +345,10 @@ public sealed class MainForm : Form
         _btnCompareWrite = CreateButton("② 对比在线值并写回", TTypeMini.Default);
         _btnCompareWrite.Enabled = false;
         _btnCompareWrite.Click += async (_, _) => await RunCompareAndWriteWorkflowAsync();
+
+        _btnSaveBackup = CreateButton("手动存档", TTypeMini.Default);
+        _btnSaveBackup.Enabled = false;
+        _btnSaveBackup.Click += async (_, _) => await SaveCurrentBackupAsync();
 
         _btnLoadBackup = CreateButton("加载本地备份", TTypeMini.Default);
         _btnLoadBackup.Click += async (_, _) => await LoadLocalBackupAsync();
@@ -361,10 +369,11 @@ public sealed class MainForm : Form
         row2.Controls.Add(_btnRead, 0, 0);
         row2.Controls.Add(_btnBrowseDbs, 1, 0);
         row2.Controls.Add(_btnCompareWrite, 2, 0);
-        row2.Controls.Add(_btnLoadBackup, 3, 0);
-        row2.Controls.Add(_btnCancel, 4, 0);
-        row2.Controls.Add(new System.Windows.Forms.Panel { Dock = DockStyle.Fill }, 5, 0);
-        row2.Controls.Add(_chkDryRun, 6, 0);
+        row2.Controls.Add(_btnSaveBackup, 3, 0);
+        row2.Controls.Add(_btnLoadBackup, 4, 0);
+        row2.Controls.Add(_btnCancel, 5, 0);
+        row2.Controls.Add(new System.Windows.Forms.Panel { Dock = DockStyle.Fill }, 6, 0);
+        row2.Controls.Add(_chkDryRun, 7, 0);
 
         _topArea.Controls.Add(row1, 0, 0);
         _topArea.Controls.Add(_advancedRow, 0, 1);
@@ -397,17 +406,18 @@ public sealed class MainForm : Form
         _filterToolbar = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 6,
+            ColumnCount = 7,
             RowCount = 1,
             Margin = new Padding(0, 0, 0, 4)
         };
         _filterToolbar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _filterToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));  // Search
         _filterToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // Status lbl
-        _filterToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 148));// Status dropdown
+        _filterToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));// Status dropdown
         _filterToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // Adv filter checkbox
         _filterToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));  // Spacer
         _filterToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));     // Raw DB picker
+        _filterToolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88)); // Clear table btn
 
         _txtSearch = CreateInput("搜索变量路径、类型、非优化偏移 (DBD16 / DBX0.0) 或 Hex 偏移 (+0010)...");
         _txtSearch.AllowClear = true;
@@ -442,8 +452,13 @@ public sealed class MainForm : Form
         _cmbRawDbPicker = CreateSelect(isDropdownOnly: true);
         _cmbRawDbPicker.Width = 110;
         _cmbRawDbPicker.Visible = false;
-        _cmbRawDbPicker.Margin = new Padding(6, 1, 0, 1);
+        _cmbRawDbPicker.Margin = new Padding(6, 1, 6, 1);
         _cmbRawDbPicker.SelectedIndexChanged += (_, _) => OnRawDbPickerChanged();
+
+        _btnClearTable = CreateButton("清空表格", TTypeMini.Default);
+        _btnClearTable.Enabled = false;
+        _btnClearTable.Margin = new Padding(6, 1, 0, 1);
+        _btnClearTable.Click += (_, _) => ClearTableData();
 
         _filterToolbar.Controls.Add(_txtSearch, 0, 0);
         _filterToolbar.Controls.Add(MakeFieldLabel("状态"), 1, 0);
@@ -451,6 +466,7 @@ public sealed class MainForm : Form
         _filterToolbar.Controls.Add(_chkAdvFilter, 3, 0);
         _filterToolbar.Controls.Add(new System.Windows.Forms.Panel { Dock = DockStyle.Fill }, 4, 0);
         _filterToolbar.Controls.Add(_cmbRawDbPicker, 5, 0);
+        _filterToolbar.Controls.Add(_btnClearTable, 6, 0);
 
         // Row 1: Collapsible Advanced Checkbox Actions Bar
         _advCheckBar = new TableLayoutPanel
@@ -499,15 +515,15 @@ public sealed class MainForm : Form
             RowHeight = 32,
             RowHeightHeader = 34
         };
-        _symbolicTable.Columns.Add(new ColumnCheck("Selected") { Width = "44" });
-        _symbolicTable.Columns.Add(new Column("DbTag", "DB", ColumnAlign.Center) { Width = "84" });
-        _symbolicTable.Columns.Add(new Column("Path", "变量完整路径", ColumnAlign.Left) { MinWidth = "200" });
-        _symbolicTable.Columns.Add(new Column("TypeName", "数据类型", ColumnAlign.Center) { Width = "90" });
-        _symbolicTable.Columns.Add(new Column("OffsetDisplay", "偏移/模式", ColumnAlign.Center) { Width = "88" });
-        _symbolicTable.Columns.Add(new Column("BackupValueText", "备份快照值", ColumnAlign.Left) { Width = "120" });
-        _symbolicTable.Columns.Add(new Column("OnlineValueText", "PLC当前在线值", ColumnAlign.Left) { Width = "120" });
-        _symbolicTable.Columns.Add(new Column("StatusTag", "执行状态", ColumnAlign.Center) { Width = "145" });
-        _symbolicTable.Columns.Add(new Column("StatusDetail", "详细说明", ColumnAlign.Left) { MinWidth = "140", Ellipsis = true });
+        _symbolicTable.Columns.Add(new ColumnCheck("Selected") { Width = "40" });
+        _symbolicTable.Columns.Add(new Column("DbTag", "DB", ColumnAlign.Center) { Width = "68" });
+        _symbolicTable.Columns.Add(new Column("Path", "变量路径", ColumnAlign.Left) { MinWidth = "180" });
+        _symbolicTable.Columns.Add(new Column("TypeName", "类型", ColumnAlign.Center) { Width = "76" });
+        _symbolicTable.Columns.Add(new Column("OffsetDisplay", "偏移/模式", ColumnAlign.Center) { Width = "80" });
+        _symbolicTable.Columns.Add(new Column("BackupValueText", "快照值", ColumnAlign.Left) { Width = "108" });
+        _symbolicTable.Columns.Add(new Column("OnlineValueText", "在线值", ColumnAlign.Left) { Width = "108" });
+        _symbolicTable.Columns.Add(new Column("StatusTag", "状态", ColumnAlign.Center) { Width = "116" });
+        _symbolicTable.Columns.Add(new Column("StatusDetail", "详细说明", ColumnAlign.Left) { MinWidth = "150", Ellipsis = true });
         _symbolicTable.CheckedChanged += (_, _) => UpdateStatsSummary();
         _symbolicTable.SetRowStyle += OnSymbolicTableSetRowStyle;
 
@@ -947,6 +963,7 @@ public sealed class MainForm : Form
             _chkDryRun.Checked = s.DryRunEnabled;
             _advancedRow.Visible = s.AdvancedExpanded;
             _btnAdvanced.Text = _advancedRow.Visible ? "高级设置 ▴" : "高级设置 ▾";
+            _lastBackupDirectory = s.LastBackupDirectory ?? string.Empty;
             OnProtocolSelectionChanged();
         }
         finally
@@ -971,7 +988,8 @@ public sealed class MainForm : Form
             LastOpcUaSecurityPolicy = cfg.OpcUaSecurityPolicy,
             DryRunEnabled = _chkDryRun.Checked,
             IsDarkTheme = AntdUI.Config.IsDark,
-            AdvancedExpanded = _advancedRow.Visible
+            AdvancedExpanded = _advancedRow.Visible,
+            LastBackupDirectory = _lastBackupDirectory
         };
         _storage.SaveUserSettings(settings);
 
@@ -1179,15 +1197,15 @@ public sealed class MainForm : Form
                     var target = dbTargets[i];
                     SetProgress(i / (float)dbTargets.Count, $"正在读取 {target.DisplayText} ({i + 1}/{dbTargets.Count})...");
 
-                    var (snap, items, _) = await _symbolicService.ReadAndBackupTargetAsync(session.SymbolicClient!, target, AppendLog, ct);
+                    var (snap, items) = await _symbolicService.ReadTargetAsync(session.SymbolicClient!, target, AppendLog, ct);
                     _symbolicBackups[snap.TargetKey] = snap;
                     _allSymbolicItems.AddRange(items);
                 }
 
-                SetProgress(1f, $"读取完成，共 {_allSymbolicItems.Count} 个变量已备份留底");
+                SetProgress(1f, $"读取完成，共 {_allSymbolicItems.Count} 个变量（未存档，可直接写回或点手动存档）");
                 _currentPage = 1;
                 RefreshActiveGrid();
-                AntdUI.Message.success(this, $"读取并自动备份完成：共 {dbTargets.Count} 个 DB，{_allSymbolicItems.Count} 个变量");
+                AntdUI.Message.success(this, $"读取完成：共 {dbTargets.Count} 个 DB，{_allSymbolicItems.Count} 个变量（未存档）");
             }
             else
             {
@@ -1205,14 +1223,14 @@ public sealed class MainForm : Form
                 {
                     ct.ThrowIfCancellationRequested();
                     int db = dbNumbers[i];
-                    var (meta, data, _) = await _rawService.ReadAndBackupDbAsync(
+                    var (meta, data) = await _rawService.ReadDbAsync(
                         session.RawClient!, db, cfg.RawByteLength, progress, AppendLog, ct);
                     _rawDbStore[db] = (meta, data, null, false, false);
                 }
 
                 PopulateRawDbPicker(dbNumbers);
-                SetProgress(1f, $"原始字节读取完成（共 {dbNumbers.Count} 个 DB）");
-                AntdUI.Message.success(this, $"原始字节读取并备份完成（共 {dbNumbers.Count} 个 DB）");
+                SetProgress(1f, $"原始字节读取完成（共 {dbNumbers.Count} 个 DB，未存档）");
+                AntdUI.Message.success(this, $"原始字节读取完成：共 {dbNumbers.Count} 个 DB（未存档）");
             }
         }
         catch (OperationCanceledException)
@@ -1231,6 +1249,194 @@ public sealed class MainForm : Form
         }
     }
 
+    private string ResolveInitialBackupDirectory()
+    {
+        if (!string.IsNullOrWhiteSpace(_lastBackupDirectory) && Directory.Exists(_lastBackupDirectory))
+            return _lastBackupDirectory;
+        if (Directory.Exists(_storage.BackupsDirectory))
+            return _storage.BackupsDirectory;
+        return AppContext.BaseDirectory;
+    }
+
+    // =========================================================================
+    // Workflow 1b: Manual Archive to Custom Path (.json or .bin)
+    // =========================================================================
+    private async Task SaveCurrentBackupAsync()
+    {
+        if (!_isRawViewMode && _symbolicBackups.Count == 0)
+        {
+            AntdUI.Message.warn(this, "当前表格没有可存档的符号数据，请先读取 PLC。");
+            return;
+        }
+        if (_isRawViewMode && _rawDbStore.Count == 0)
+        {
+            AntdUI.Message.warn(this, "当前表格没有可存档的原始字节数据，请先读取 PLC。");
+            return;
+        }
+
+        string initialDir = ResolveInitialBackupDirectory();
+
+        try
+        {
+            if (!_isRawViewMode)
+            {
+                if (_symbolicBackups.Count == 1)
+                {
+                    var snap = _symbolicBackups.Values.First();
+                    using var sfd = new SaveFileDialog
+                    {
+                        Title = "手动存档（自定义保存路径）",
+                        InitialDirectory = initialDir,
+                        FileName = _storage.BuildDefaultSymbolicFileName(snap),
+                        Filter = "S7 符号备份 (*.json)|*.json|所有文件 (*.*)|*.*",
+                        DefaultExt = "json",
+                        OverwritePrompt = true
+                    };
+                    if (sfd.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(sfd.FileName))
+                        return;
+
+                    string savedPath = await _storage.SaveSymbolicBackupToPathAsync(snap, sfd.FileName, isPreWrite: false);
+                    _lastBackupDirectory = Path.GetDirectoryName(savedPath) ?? _lastBackupDirectory;
+                    PersistCurrentSettings(includeRecentHistory: false);
+
+                    foreach (var item in _allSymbolicItems)
+                    {
+                        if (item.Status == DiffStatus.Read)
+                        {
+                            item.StatusDetail = "已存档";
+                        }
+                    }
+                    BindCurrentPage();
+                    AppendLog($"[手动存档] {snap.TargetKey} 已保存至 {savedPath} (CRC32={snap.Crc32})");
+                    AntdUI.Message.success(this, $"已存档：{Path.GetFileName(savedPath)}");
+                }
+                else
+                {
+                    using var fbd = new System.Windows.Forms.FolderBrowserDialog
+                    {
+                        Description = $"选择存档目录（将保存全部 {_symbolicBackups.Count} 个 DB 符号备份）",
+                        UseDescriptionForTitle = true,
+                        InitialDirectory = initialDir
+                    };
+                    if (fbd.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(fbd.SelectedPath))
+                        return;
+
+                    int savedCount = 0;
+                    foreach (var kv in _symbolicBackups.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+                    {
+                        string savedPath = await _storage.SaveSymbolicBackupToDirectoryAsync(kv.Value, fbd.SelectedPath, isPreWrite: false);
+                        AppendLog($"[手动存档] {kv.Key} 已保存至 {savedPath} (CRC32={kv.Value.Crc32})");
+                        savedCount++;
+                    }
+                    _lastBackupDirectory = fbd.SelectedPath;
+                    PersistCurrentSettings(includeRecentHistory: false);
+
+                    foreach (var item in _allSymbolicItems)
+                    {
+                        if (item.Status == DiffStatus.Read)
+                        {
+                            item.StatusDetail = "已存档";
+                        }
+                    }
+                    BindCurrentPage();
+                    AntdUI.Message.success(this, $"已存档 {savedCount} 个 DB 至 {fbd.SelectedPath}");
+                }
+            }
+            else
+            {
+                if (_rawDbStore.Count == 1)
+                {
+                    var entry = _rawDbStore.Values.First();
+                    using var sfd = new SaveFileDialog
+                    {
+                        Title = "手动存档（自定义保存路径）",
+                        InitialDirectory = initialDir,
+                        FileName = _storage.BuildDefaultRawFileName(entry.Meta),
+                        Filter = "S7 原始字节备份 (*.bin)|*.bin|所有文件 (*.*)|*.*",
+                        DefaultExt = "bin",
+                        OverwritePrompt = true
+                    };
+                    if (sfd.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(sfd.FileName))
+                        return;
+
+                    string savedPath = await _storage.SaveRawBackupToPathAsync(entry.Meta, entry.BackupData, sfd.FileName, isPreWrite: false);
+                    _lastBackupDirectory = Path.GetDirectoryName(savedPath) ?? _lastBackupDirectory;
+                    PersistCurrentSettings(includeRecentHistory: false);
+
+                    AppendLog($"[手动存档] DB{entry.Meta.DbNumber} 已保存至 {savedPath} (含 .meta.json，CRC32={entry.Meta.Crc32})");
+                    AntdUI.Message.success(this, $"已存档：{Path.GetFileName(savedPath)}");
+                }
+                else
+                {
+                    using var fbd = new System.Windows.Forms.FolderBrowserDialog
+                    {
+                        Description = $"选择存档目录（将保存全部 {_rawDbStore.Count} 个 DB 原始字节备份）",
+                        UseDescriptionForTitle = true,
+                        InitialDirectory = initialDir
+                    };
+                    if (fbd.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(fbd.SelectedPath))
+                        return;
+
+                    int savedCount = 0;
+                    foreach (var kv in _rawDbStore.OrderBy(k => k.Key))
+                    {
+                        string savedPath = await _storage.SaveRawBackupToDirectoryAsync(kv.Value.Meta, kv.Value.BackupData, fbd.SelectedPath, isPreWrite: false);
+                        AppendLog($"[手动存档] DB{kv.Key} 已保存至 {savedPath} (CRC32={kv.Value.Meta.Crc32})");
+                        savedCount++;
+                    }
+                    _lastBackupDirectory = fbd.SelectedPath;
+                    PersistCurrentSettings(includeRecentHistory: false);
+                    AntdUI.Message.success(this, $"已存档 {savedCount} 个 DB 至 {fbd.SelectedPath}");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[错误] 手动存档失败：{ex.Message}");
+            AntdUI.Message.error(this, $"存档失败：{ex.Message}");
+        }
+    }
+
+    private void ClearTableData()
+    {
+        if (_isBusy) return;
+
+        _symbolicBackups.Clear();
+        _lastOnlineSymbolicByTarget.Clear();
+        _allSymbolicItems.Clear();
+        _filteredSymbolicItems.Clear();
+        _symbolicDiffPrepared = false;
+
+        _rawDbStore.Clear();
+        _currentRawDbNumber = 0;
+        _allHexRows.Clear();
+        _filteredHexRows.Clear();
+        _selectedByteOffset = 0;
+        _cmbRawDbPicker.Items.Clear();
+        _cmbRawDbPicker.Visible = false;
+
+        _lblDecoderOffset.Text = "偏移: +0000";
+        _lblDecoderBool.Text = "Bool[0..7]: —";
+        _lblDecoderByte.Text = "Byte: —";
+        _lblDecoderInt16.Text = "Int16: —";
+        _lblDecoderUInt16.Text = "UInt16: —";
+        _lblDecoderDInt.Text = "DInt32: —";
+        _lblDecoderReal.Text = "Real: —";
+
+        _currentPage = 1;
+        _pagination.Total = 0;
+        _pagination.Current = 1;
+        _progress.Value = 0f;
+
+        _symbolicTable.DataSource = null;
+        _hexTable.DataSource = null;
+
+        UpdateActionStates();
+        UpdateStatsSummary();
+        AppendLog("已清空当前表格数据。");
+        AntdUI.Message.info(this, "表格已清空");
+    }
+
     // =========================================================================
     // Workflow 2: Load Local Backup (.json or .bin)
     // =========================================================================
@@ -1239,13 +1445,20 @@ public sealed class MainForm : Form
         using var ofd = new OpenFileDialog
         {
             Title = "选择本地备份文件（支持多选同类型 DB 备份）",
-            InitialDirectory = Directory.Exists(_storage.BackupsDirectory) ? _storage.BackupsDirectory : AppContext.BaseDirectory,
+            InitialDirectory = ResolveInitialBackupDirectory(),
             Filter = "S7 备份文件 (*.json;*.bin)|*.json;*.bin|符号备份 (*.json)|*.json|原始字节备份 (*.bin)|*.bin",
             Multiselect = true
         };
 
         if (ofd.ShowDialog(this) != DialogResult.OK || ofd.FileNames.Length == 0)
             return;
+
+        string? pickedDir = Path.GetDirectoryName(ofd.FileNames[0]);
+        if (!string.IsNullOrWhiteSpace(pickedDir))
+        {
+            _lastBackupDirectory = pickedDir;
+            PersistCurrentSettings(includeRecentHistory: false);
+        }
 
         BeginBusy("正在校验并加载本地备份...");
         try
@@ -1304,7 +1517,7 @@ public sealed class MainForm : Form
                             BackupRawBase64 = item.RawBase64,
                             OnlineValueText = "（待在线对比）",
                             Status = DiffStatus.Read,
-                            StatusDetail = $"来自本地备份 ({Path.GetFileName(loaded.FilePath)})，点击「② 对比在线值并写回」执行在线比对"
+                            StatusDetail = "本地备份，待对比"
                         });
                     }
                 }
@@ -1850,6 +2063,8 @@ public sealed class MainForm : Form
         _btnCancel.Enabled = _isBusy;
         bool hasData = _isRawViewMode ? _rawDbStore.Count > 0 : _symbolicBackups.Count > 0;
         _btnCompareWrite.Enabled = !_isBusy && hasData;
+        _btnSaveBackup.Enabled = !_isBusy && hasData;
+        _btnClearTable.Enabled = !_isBusy && hasData;
         UpdateDryRunVisuals();
     }
 
@@ -1885,6 +2100,10 @@ public sealed class MainForm : Form
             int diffRows = _allHexRows.Count(r => r.HasDiff);
             _lblStats.Text = $"DB{_currentRawDbNumber} · 备份 {entry.BackupData.Length:N0} 字节 · 共 {_allHexRows.Count} 行" +
                              (entry.OnlineData != null ? $" · 在线 {entry.OnlineData.Length:N0} 字节 · 差异行 {diffRows}" : string.Empty);
+        }
+        else
+        {
+            _lblStats.Text = "就绪 · 等待读取 PLC 或加载本地备份";
         }
     }
 

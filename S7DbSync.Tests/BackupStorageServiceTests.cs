@@ -179,7 +179,8 @@ public class BackupStorageServiceTests : IDisposable
             LastRawByteLength = 512,
             DryRunEnabled = true,
             IsDarkTheme = false,
-            AdvancedExpanded = true
+            AdvancedExpanded = true,
+            LastBackupDirectory = @"D:\CustomBackups\Line1"
         };
 
         _storage.SaveUserSettings(saved);
@@ -195,5 +196,46 @@ public class BackupStorageServiceTests : IDisposable
         Assert.True(loaded.DryRunEnabled);
         Assert.False(loaded.IsDarkTheme);
         Assert.True(loaded.AdvancedExpanded);
+        Assert.Equal(@"D:\CustomBackups\Line1", loaded.LastBackupDirectory);
+    }
+
+    [Fact]
+    public async Task SaveSymbolicAndRawBackupToCustomPath_RoundTripLoadSucceeds()
+    {
+        string customDir = Path.Combine(_tempDir, "CustomArchive", "Nested");
+        string symPath = Path.Combine(customDir, "my_recipe_snapshot.json");
+        var snap = new BackupSnapshot
+        {
+            PlcIp = "192.168.0.10",
+            Protocol = "S7CommPlus",
+            DbNumber = 100,
+            Items = new List<BackupItemRecord>
+            {
+                new() { Path = "DB100.Setpoint", TypeName = "Real", DatatypeId = Datatype.Real, SoftdatatypeId = (int)Softdatatype.S7COMMP_SOFTDATATYPE_REAL, ValueText = "88.5", RawBase64 = SerializePValueToBase64(new ValueReal(88.5f)) }
+            }
+        };
+
+        string savedSym = await _storage.SaveSymbolicBackupToPathAsync(snap, symPath);
+        Assert.Equal(symPath, savedSym);
+        Assert.True(File.Exists(symPath));
+        Assert.False(Directory.Exists(_storage.BackupsDirectory));
+
+        var loadedSym = await _storage.LoadBackupAsync(symPath);
+        Assert.False(loadedSym.IsRawBinary);
+        Assert.Single(loadedSym.Snapshot.Items);
+        Assert.Equal("88.5", loadedSym.Snapshot.Items[0].ValueText);
+
+        string rawPath = Path.Combine(customDir, "db10_custom.bin");
+        byte[] rawBytes = { 0x10, 0x20, 0x30, 0x40 };
+        var meta = new BackupSnapshot { PlcIp = "192.168.0.20", Protocol = "S7Legacy", DbNumber = 10 };
+
+        string savedRaw = await _storage.SaveRawBackupToPathAsync(meta, rawBytes, rawPath);
+        Assert.Equal(rawPath, savedRaw);
+        Assert.True(File.Exists(rawPath));
+        Assert.True(File.Exists(Path.ChangeExtension(rawPath, ".meta.json")));
+
+        var loadedRaw = await _storage.LoadBackupAsync(rawPath);
+        Assert.True(loadedRaw.IsRawBinary);
+        Assert.Equal(rawBytes, loadedRaw.RawBytes);
     }
 }

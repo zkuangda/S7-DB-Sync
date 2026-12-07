@@ -211,7 +211,7 @@ public sealed class S7SymbolicClient : IS7SymbolicClient
                     ValueText = "<跳过>",
                     RawBase64 = string.Empty,
                     IsSupported = false,
-                    SkipReason = $"硬件/指针/系统类型 ({typeName})，安全跳过"
+                    SkipReason = $"系统类型({typeName})跳过"
                 });
                 continue;
             }

@@ -54,7 +54,7 @@ public static class OpcUaValueCodec
         object? val = variant.Value;
         if (val == null)
         {
-            skipReason = "OPC UA 节点值为空 (Null)，安全跳过";
+            skipReason = "节点值为空，跳过";
             return false;
         }
 
@@ -81,7 +81,7 @@ public static class OpcUaValueCodec
         if (!IsSupportedPrimitive(bt))
         {
             typeName = bt.ToString();
-            skipReason = $"OPC UA 复合/系统类型 ({bt})，安全跳过";
+            skipReason = $"复合类型({bt})跳过";
             return false;
         }
 
@@ -132,7 +132,7 @@ public static class OpcUaValueCodec
         }
 
         typeName = $"{GetFriendlyTypeName(bt)}[多维]";
-        skipReason = $"暂不支持多维数组 ({typeName})，安全跳过";
+        skipReason = $"多维数组({typeName})跳过";
         return false;
     }
 
@@ -937,7 +937,7 @@ public sealed class S7OpcUaClient : IS7SymbolicClient
                         OffsetDisplay = "OPC UA",
                         ValueText = "<不可读>",
                         IsSupported = false,
-                        SkipReason = $"OPC UA 拒绝读取 ({codeText})"
+                        SkipReason = $"读取被拒({codeText})"
                     });
                     continue;
                 }

@@ -45,7 +45,18 @@ public sealed class BackupStorageService
         BackupsDirectory = Path.Combine(AppBaseDirectory, "Backups");
         RecentFilePath = Path.Combine(AppBaseDirectory, "recent.json");
         SettingsFilePath = Path.Combine(AppBaseDirectory, "settings.json");
-        Directory.CreateDirectory(BackupsDirectory);
+    }
+
+    public string BuildDefaultSymbolicFileName(BackupSnapshot snapshot, bool isPreWrite = false)
+    {
+        var ts = snapshot.Timestamp == default ? DateTimeOffset.Now : snapshot.Timestamp;
+        return BuildBackupFileName(snapshot.PlcIp, snapshot.DbNumber, snapshot.DbSymbolName, ts, isPreWrite, ".json");
+    }
+
+    public string BuildDefaultRawFileName(BackupSnapshot meta, bool isPreWrite = false)
+    {
+        var ts = meta.Timestamp == default ? DateTimeOffset.Now : meta.Timestamp;
+        return BuildBackupFileName(meta.PlcIp, meta.DbNumber, meta.DbSymbolName, ts, isPreWrite, ".bin");
     }
 
     public string ComputeSymbolicCrc32(BackupSnapshot snapshot)
@@ -66,30 +77,65 @@ public sealed class BackupStorageService
 
     public string ComputeRawCrc32(byte[] rawData) => Crc32Helper.ComputeHex(rawData);
 
-    public async Task<string> SaveSymbolicBackupAsync(BackupSnapshot snapshot, bool isPreWrite = false, CancellationToken ct = default)
+    public Task<string> SaveSymbolicBackupAsync(BackupSnapshot snapshot, bool isPreWrite = false, CancellationToken ct = default)
+        => SaveSymbolicBackupToDirectoryAsync(snapshot, BackupsDirectory, isPreWrite, ct);
+
+    public Task<string> SaveSymbolicBackupToDirectoryAsync(BackupSnapshot snapshot, string directory, bool isPreWrite = false, CancellationToken ct = default)
     {
-        Directory.CreateDirectory(BackupsDirectory);
+        if (snapshot.Timestamp == default)
+        {
+            snapshot.Timestamp = DateTimeOffset.Now;
+        }
+        string fileName = BuildBackupFileName(snapshot.PlcIp, snapshot.DbNumber, snapshot.DbSymbolName, snapshot.Timestamp, isPreWrite, ".json");
+        string fullPath = Path.Combine(directory, fileName);
+        return SaveSymbolicBackupToPathAsync(snapshot, fullPath, isPreWrite, ct);
+    }
+
+    public async Task<string> SaveSymbolicBackupToPathAsync(BackupSnapshot snapshot, string fullPath, bool isPreWrite = false, CancellationToken ct = default)
+    {
+        string? dir = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
         snapshot.SchemaVersion = "1.0";
-        snapshot.BackupTag = isPreWrite ? "PreWrite" : "ManualRead";
+        snapshot.BackupTag = isPreWrite ? "PreWrite" : "ManualArchive";
         if (snapshot.Timestamp == default)
         {
             snapshot.Timestamp = DateTimeOffset.Now;
         }
         snapshot.Crc32 = ComputeSymbolicCrc32(snapshot);
 
-        string fileName = BuildBackupFileName(snapshot.PlcIp, snapshot.DbNumber, snapshot.DbSymbolName, snapshot.Timestamp, isPreWrite, ".json");
-        string fullPath = Path.Combine(BackupsDirectory, fileName);
-
         string json = JsonSerializer.Serialize(snapshot, WriteJsonOptions);
         await File.WriteAllTextAsync(fullPath, json, new UTF8Encoding(false), ct);
         return fullPath;
     }
 
-    public async Task<string> SaveRawBackupAsync(BackupSnapshot meta, byte[] rawData, bool isPreWrite = false, CancellationToken ct = default)
+    public Task<string> SaveRawBackupAsync(BackupSnapshot meta, byte[] rawData, bool isPreWrite = false, CancellationToken ct = default)
+        => SaveRawBackupToDirectoryAsync(meta, rawData, BackupsDirectory, isPreWrite, ct);
+
+    public Task<string> SaveRawBackupToDirectoryAsync(BackupSnapshot meta, byte[] rawData, string directory, bool isPreWrite = false, CancellationToken ct = default)
     {
-        Directory.CreateDirectory(BackupsDirectory);
+        if (meta.Timestamp == default)
+        {
+            meta.Timestamp = DateTimeOffset.Now;
+        }
+        string binName = BuildBackupFileName(meta.PlcIp, meta.DbNumber, meta.DbSymbolName, meta.Timestamp, isPreWrite, ".bin");
+        string binPath = Path.Combine(directory, binName);
+        return SaveRawBackupToPathAsync(meta, rawData, binPath, isPreWrite, ct);
+    }
+
+    public async Task<string> SaveRawBackupToPathAsync(BackupSnapshot meta, byte[] rawData, string binPath, bool isPreWrite = false, CancellationToken ct = default)
+    {
+        string? dir = Path.GetDirectoryName(binPath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
         meta.SchemaVersion = "1.0";
-        meta.BackupTag = isPreWrite ? "PreWrite" : "ManualRead";
+        meta.BackupTag = isPreWrite ? "PreWrite" : "ManualArchive";
         if (meta.Timestamp == default)
         {
             meta.Timestamp = DateTimeOffset.Now;
@@ -98,8 +144,6 @@ public sealed class BackupStorageService
         meta.Crc32 = ComputeRawCrc32(rawData);
         meta.Items = new List<BackupItemRecord>();
 
-        string binName = BuildBackupFileName(meta.PlcIp, meta.DbNumber, meta.DbSymbolName, meta.Timestamp, isPreWrite, ".bin");
-        string binPath = Path.Combine(BackupsDirectory, binName);
         string metaPath = Path.ChangeExtension(binPath, ".meta.json");
 
         await File.WriteAllBytesAsync(binPath, rawData, ct);

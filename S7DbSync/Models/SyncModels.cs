@@ -26,17 +26,17 @@ public static class DiffStatusHelper
     public static string GetDisplayText(DiffStatus status) => status switch
     {
         DiffStatus.Read => "已读取",
-        DiffStatus.Modified => "值有差异(待写回)",
-        DiffStatus.Unchanged => "值一致(自动跳过)",
+        DiffStatus.Modified => "有差异(待写)",
+        DiffStatus.Unchanged => "值一致(跳过)",
         DiffStatus.Added => "新增变量",
         DiffStatus.Deleted => "已删除(跳过)",
-        DiffStatus.TypeMismatch => "类型不匹配(强制跳过)",
-        DiffStatus.Unsupported => "不支持类型(已跳过)",
-        DiffStatus.DryRunPassed => "演练通过(未下发)",
-        DiffStatus.WrittenVerified => "已写入并校验一致",
-        DiffStatus.WrittenRefreshed => "已写入(已被PLC扫描刷新)",
-        DiffStatus.SkippedUnchecked => "已取消勾选",
-        DiffStatus.SkippedReadOnly => "已跳过(只读/PLC拒绝)",
+        DiffStatus.TypeMismatch => "类型不匹配",
+        DiffStatus.Unsupported => "不支持(跳过)",
+        DiffStatus.DryRunPassed => "演练通过",
+        DiffStatus.WrittenVerified => "已写入(一致)",
+        DiffStatus.WrittenRefreshed => "已写入(已刷新)",
+        DiffStatus.SkippedUnchecked => "未勾选跳过",
+        DiffStatus.SkippedReadOnly => "只读跳过",
         DiffStatus.WriteFailed => "写入失败",
         _ => status.ToString()
     };
